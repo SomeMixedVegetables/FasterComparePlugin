@@ -120,6 +120,7 @@ inline int64_t commonSize(const Words& a, const Words& b, std::vector<int64_t>& 
 
 // Finds which lines of a difference are edited versions of each other.
 class Pairer {
+	static constexpr size_t kLook = 1 << 16; // how much of a very long line decides whether it is similar
 	const Rules &ra, &rb;
 	const bool byChar;
 	std::vector<int64_t> row;
@@ -157,6 +158,7 @@ class Pairer {
 	}
 	bool similar(std::string_view a, std::string_view b) {
 		if (quick(a, b) >= std::max(1, ra.o.similarity)) return true;
+		a = a.substr(0, kLook); b = b.substr(0, kLook);
 		wa.set(ra, a); wb.set(rb, b);
 		const int s = similarity(wa, wb);
 		return s >= 0 && s >= ra.o.similarity;
@@ -166,8 +168,8 @@ class Pairer {
 	void exact(const Lines& A, const Lines& B, int64_t i0, int64_t i1, int64_t j0, int64_t j1, std::vector<Pair>& out) {
 		const int64_t n = i1 - i0, m = j1 - j0;
 		std::vector<Words> x(n), y(m);
-		for (int64_t q = 0; q < n; ++q) x[q].set(ra, A[i0 + q]);
-		for (int64_t q = 0; q < m; ++q) y[q].set(rb, B[j0 + q]);
+		for (int64_t q = 0; q < n; ++q) x[q].set(ra, A[i0 + q].substr(0, kLook));
+		for (int64_t q = 0; q < m; ++q) y[q].set(rb, B[j0 + q].substr(0, kLook));
 		std::vector<int> sim(n * m), best((n + 1) * (m + 1), 0);
 		for (int64_t i = n; i--;) for (int64_t j = m; j--;) {
 			const int s = sim[i * m + j] = similarity(x[i], y[j]);
@@ -385,6 +387,19 @@ inline std::vector<Segment> layOut(const LineIndex& A, const LineIndex& B, const
 }
 
 struct Mark { int64_t from, to; bool moved; }; // bytes within the line
+
+// The same for lines too long to look at closely: everything between their common start and end.
+inline void endsApart(std::string_view a, std::string_view b, std::vector<Mark>& ma, std::vector<Mark>& mb) {
+	const size_t n = std::min(a.size(), b.size());
+	size_t p = 0, q = 0;
+	while (p < n && a[p] == b[p]) ++p;
+	while (q < n - p && a[a.size() - 1 - q] == b[b.size() - 1 - q]) ++q;
+	auto inside = [](std::string_view s, size_t at) { return at < s.size() && ((unsigned char)s[at] & 0xC0) == 0x80; }; // within a UTF-8 character
+	while (p && (inside(a, p) || inside(b, p))) --p;
+	while (q && inside(a, a.size() - q)) --q;
+	if (p + q < a.size()) ma.push_back({ (int64_t)p, (int64_t)(a.size() - q), false });
+	if (p + q < b.size()) mb.push_back({ (int64_t)p, (int64_t)(b.size() - q), false });
+}
 
 // The parts of two paired lines that differ.
 inline void lineDifferences(const Rules& ra, const Rules& rb, std::string_view la, std::string_view lb, std::vector<Mark>& ma, std::vector<Mark>& mb) {

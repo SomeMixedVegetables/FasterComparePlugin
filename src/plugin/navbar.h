@@ -15,6 +15,7 @@ class NavBar {
 	std::vector<Run> runs;     // with one more at the end
 	int64_t rowsPerStep = 1;   // rows that a long stretch shows as one step of the bar
 	int64_t offset = 0, top = -1; // the first pixel of the bar on display; the row at the top of the editor
+	int wheel = 0;
 	int scale = 1;             // pixels per step
 
 	static uint32_t rgb(int r, int g, int b) { return r << 16 | g << 8 | b; }
@@ -193,7 +194,11 @@ public:
 		case WM_LBUTTONDOWN: SetCapture(hwnd); click(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); break;
 		case WM_MOUSEMOVE: if (GetCapture() == hwnd) click(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)); break;
 		case WM_LBUTTONUP: ReleaseCapture(); break;
-		case WM_MOUSEWHEEL: if (cmp.shown()) view[0](SCI_LINESCROLL, 0, -GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA * view[0](SCI_LINESONSCREEN)); break;
+		case WM_MOUSEWHEEL:
+			wheel += GET_WHEEL_DELTA_WPARAM(wp); // touchpads send many small steps
+			if (cmp.shown()) view[0](SCI_LINESCROLL, 0, -(wheel / WHEEL_DELTA) * view[0](SCI_LINESONSCREEN));
+			wheel %= WHEEL_DELTA;
+			break;
 		}
 	}
 	std::string describe() const; // test build

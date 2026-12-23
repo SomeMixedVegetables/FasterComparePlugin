@@ -74,6 +74,7 @@ void inspect(const char* path) {
 	for (size_t p = 0; p < steps.size();) {
 		const size_t e = std::min(steps.find(',', p), steps.size());
 		const std::string s = steps.substr(p, e - p);
+		if (getenv("FASTCMP_TRACE")) { fprintf(f, "trace: %s at %llu ms, stale %d, loose %d\n", s.c_str(), GetTickCount64() % 1000000, cmp.stale, cmp.active && cmp.loose()); fflush(f); }
 		if (s == "next") cmdNext(); else if (s == "prev") cmdPrev(); else if (s == "clear") cmdClear(); else if (s == "compare") cmdCompare(); else if (s == "again") tryCompare(true);
 		else if (s == "scroll" && cmp.active) {
 			int64_t bad = 0, steps = 0;
@@ -93,6 +94,73 @@ void inspect(const char* path) {
 			const int64_t row = navBar.rowAt((int64_t)(navBar.pixels() * atof(s.c_str() + 5) / 100));
 			goToRow(1, row);
 			fprintf(f, "click: went to row %lld, top row now %lld\n", (long long)row, (long long)topRow());
+		}
+		else if (s == "walk" && cmp.active) { // Next and Previous must visit every difference once, whichever side is active
+			int64_t want = 0;
+			for (const Segment& g : cmp.segments) want += g.starts;
+			for (int side = 0; side < 2; ++side) {
+				activate(cmp.buffer[side]);
+				int64_t seen[2] {};
+				for (int back = 0; back < 2; ++back) {
+					const View& v = cmp.v(side);
+					v(SCI_SETEMPTYSELECTION, back ? v(SCI_GETLENGTH) : 0);
+					const bool atTop = !cmp.segments.empty() && (back ? cmp.segments.back().from(side) == v(SCI_GETLINECOUNT) - 1 : cmp.segments[0].from(side) == 0); // already standing on it
+					for (seen[back] = atTop; seen[back] < want + 5 && step(!back); ++seen[back]);
+				}
+				fprintf(f, "walk side %d: next saw %lld, previous saw %lld of %lld%s\n", side, (long long)seen[0], (long long)seen[1], (long long)want, seen[0] == want && seen[1] == want ? "" : "  WRONG");
+			}
+		}
+		else if (s == "third") nppCall(NPPM_DOOPEN, 0, (LPARAM)std::wstring(_wgetenv(L"FASTCMP_THIRD")).c_str());
+		else if (s == "back") for (int side = 0; side < 2 && cmp.active; ++side) activate(cmp.buffer[side]);
+		else if (s == "move") nppCall(NPPM_MENUCOMMAND, 0, IDM_VIEW_GOTO_ANOTHER_VIEW);
+		else if (s == "close") nppCall(NPPM_MENUCOMMAND, 0, IDM_FILE_CLOSE);
+		else if (s == "cpp") nppCall(NPPM_MENUCOMMAND, 0, IDM_LANG_CPP);
+		else if (s == "wrap") nppCall(NPPM_MENUCOMMAND, 0, IDM_VIEW_WRAP);
+		else if (s == "reload") { // the current file changes on disk and is loaded again
+			wchar_t path[1000] {};
+			nppCall(NPPM_GETFULLCURRENTPATH, 1000, (LPARAM)path);
+			std::string all;
+			FILE* r = nullptr;
+			if (!_wfopen_s(&r, path, L"rb")) { for (int c; (c = getc(r)) != EOF;) all += (char)c; fclose(r); }
+			all.erase(0, all.size() / 2);
+			if (!_wfopen_s(&r, path, L"wb")) { fwrite(all.data(), 1, all.size(), r); fclose(r); }
+			nppCall(NPPM_RELOADFILE, 0, (LPARAM)path);
+		}
+		else if (s == "replaceall") { // what Notepad++ does: no SCN_MODIFIED, one NPPN_GLOBALMODIFIED at the end
+			const View& v = view[nppCall(NPPM_GETCURRENTVIEW)];
+			{ Quiet q(v, false); for (int64_t l = 1; l < v(SCI_GETLINECOUNT) && l < 40; l += 2) v(SCI_INSERTTEXT, v(SCI_POSITIONFROMLINE, l), (sptr_t)"put in by replace all\n"); }
+			SCNotification g {};
+			g.nmhdr.code = NPPN_GLOBALMODIFIED; g.nmhdr.hwndFrom = (HWND)nppCall(NPPM_GETCURRENTBUFFERID);
+			SendMessageW(npp._nppHandle, WM_NOTIFY, 0, (LPARAM)&g);
+			beNotified(&g);
+		}
+		else if (s == "foldleft" && cmp.active) { // fold lines 5-20 on the left only, then see whether scrolling still lines up
+			const View& v = cmp.v(0);
+			for (int l = 4; l < 20; ++l) v(SCI_SETFOLDLEVEL, l, l == 4 ? SC_FOLDLEVELBASE | SC_FOLDLEVELHEADERFLAG : SC_FOLDLEVELBASE + 1);
+			v(SCI_FOLDLINE, 4, SC_FOLDACTION_CONTRACT);
+		}
+		else if (s == "lineup" && cmp.active) { // after scrolling, does the top line face its counterpart?
+			int64_t bad = 0, n = 0, i = 0, j = 0;
+			auto look = [&](int64_t la, int64_t lb) {
+				if (!cmp.v(0)(SCI_GETLINEVISIBLE, la) || la + 60 > cmp.v(0)(SCI_GETLINECOUNT)) return;
+				cmp.v(0)(SCI_SETFIRSTVISIBLELINE, cmp.v(0)(SCI_VISIBLEFROMDOCLINE, la));
+				syncFrom(0);
+				++n; bad += cmp.v(1)(SCI_DOCLINEFROMVISIBLE, cmp.v(1)(SCI_GETFIRSTVISIBLELINE)) != lb;
+			};
+			for (const Segment& g : cmp.segments) { if (g.a0 - i > 2) look(i + 1, j + 1); i = g.a1; j = g.b1; }
+			fprintf(f, "lineup: %lld places, %lld wrong\n", (long long)n, (long long)bad);
+		}
+		else if (s == "style") for (const View& v : view) fprintf(f, "style: padding color %06llx, wrap %lld\n", (long long)v(SCI_STYLEGETBACK, v.blankStyle), (long long)v(SCI_GETWRAPMODE));
+		else if (s == "clean") { // nothing of the comparison may be left in any open file
+			for (int w = 0; w < 2; ++w) for (int64_t i = 0, count = nppCall(NPPM_GETNBOPENFILES, 0, w ? SECOND_VIEW : PRIMARY_VIEW); i < count; ++i) {
+				nppCall(NPPM_ACTIVATEDOC, w, i);
+				const View& v = view[w];
+				const int mask = 1 << markAdded | 1 << markRemoved | 1 << markChanged | 1 << markMoved;
+				int64_t marks = 0, pads = 0;
+				for (sptr_t l = -1; (l = v(SCI_MARKERNEXT, l + 1, mask)) >= 0;) ++marks;
+				for (sptr_t l = 0; l < v(SCI_GETLINECOUNT); ++l) pads += v(SCI_ANNOTATIONGETLINES, l) > 0;
+				fprintf(f, "clean: view %d file %lld: %lld marked, %lld padded lines, wrap %lld%s\n", w, (long long)i, (long long)marks, (long long)pads, (long long)v(SCI_GETWRAPMODE), marks || pads ? "  LEFTOVERS" : "");
+			}
 		}
 		else if (s == "wait") { // let timers run, as they would while the user is idle
 			const ULONGLONG until = GetTickCount64() + 2000;

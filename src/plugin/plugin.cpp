@@ -25,6 +25,8 @@
 
 using namespace fastdiff;
 
+extern "C" __declspec(dllexport) void beNotified(SCNotification* n);
+
 namespace {
 
 constexpr wchar_t kName[] = L"FasterCompare";
@@ -70,6 +72,11 @@ struct Compared {
 	std::shared_ptr<const Rules> rules[2];
 	std::unordered_set<uint64_t> marked[2], inlineDone; // keyed by segment and offset, so they survive edits elsewhere
 	std::unordered_set<int64_t> ignoresDone[2];
+	int64_t length[2] {};                  // of the texts, following every edit we are told about
+	int64_t height[2] {};                  // rows each view had when the comparison was laid out
+	int64_t padded[2] { -1, -1 };          // a line with blank rows below it
+	bool edited = false;                   // lines were added or removed since the navigation bar was drawn
+	bool stale = false;                    // the text changed behind our back, so nothing here can be trusted
 	const View& v(int side) const { return view[viewOf[side]]; }
 	// Common rows count every blank row, so matching lines have the same common row on both sides.
 	int64_t toCommon(int side, int64_t row) const {
@@ -86,7 +93,10 @@ struct Compared {
 		}
 		return common - skipped;
 	}
-	bool shown() const { return active && v(0)(SCI_GETDOCPOINTER) == doc[0] && v(1)(SCI_GETDOCPOINTER) == doc[1]; }
+	bool present() const { return active && v(0)(SCI_GETDOCPOINTER) == doc[0] && v(1)(SCI_GETDOCPOINTER) == doc[1]; }
+	bool shown() const { return present() && !stale; }
+	// Folding, wrapping or editing after the comparison: rows no longer match up by number, only by line.
+	bool loose() const { for (int s = 0; s < 2; ++s) if (v(s)(SCI_VISIBLEFROMDOCLINE, v(s)(SCI_GETLINECOUNT)) != height[s]) return true; return false; }
 } cmp;
 
 LRESULT nppCall(UINT m, WPARAM w = 0, LPARAM l = 0) { return SendMessageW(npp._nppHandle, m, w, l); }
@@ -107,7 +117,35 @@ int64_t rowsOf(int side, int64_t from, int64_t to) {
 	return n;
 }
 int64_t commonRows() { return cmp.rows; }
+void countRows() { // where each segment starts on display
+	int64_t x = 0, row = 0;
+	for (Segment& g : cmp.segments) {
+		row += rowsOf(0, x, g.a0);
+		g.row = row;
+		row += std::max(rowsOf(0, g.a0, g.a1), rowsOf(1, g.b0, g.b1));
+		x = g.a1;
+	}
+	cmp.rows = row + rowsOf(0, x, cmp.v(0)(SCI_GETLINECOUNT));
+}
+// The segment that holds a line, or else the last one before it (null if there is none).
+const Segment* segmentAt(int side, int64_t line) {
+	auto g = std::partition_point(cmp.segments.begin(), cmp.segments.end(), [&](const Segment& x) { return x.from(side) <= line; });
+	return g == cmp.segments.begin() ? nullptr : &*(g - 1);
+}
+int64_t rowOfLine(int side, int64_t line) {
+	const Segment* g = segmentAt(side, line);
+	if (!g) return line;
+	return line < g->to(side) ? g->row + line - g->from(side) : g->row + std::max(g->size(0), g->size(1)) + line - g->to(side);
+}
+int64_t lineOfRow(int side, int64_t row) {
+	auto g = std::partition_point(cmp.segments.begin(), cmp.segments.end(), [&](const Segment& x) { return x.row <= row; });
+	if (g == cmp.segments.begin()) return row;
+	--g;
+	const int64_t o = row - g->row, tall = std::max(g->size(0), g->size(1));
+	return o < tall ? std::max<int64_t>(0, std::min(g->from(side) + o, g->to(side) - (g->size(side) > 0))) : g->to(side) + o - tall;
+}
 int64_t topRow() { // a side standing still at a gap reports the end of it, so the lower one is right
+	if (cmp.loose()) return rowOfLine(0, cmp.v(0)(SCI_DOCLINEFROMVISIBLE, cmp.v(0)(SCI_GETFIRSTVISIBLELINE)));
 	return std::min(cmp.toCommon(0, cmp.v(0)(SCI_GETFIRSTVISIBLELINE)), cmp.toCommon(1, cmp.v(1)(SCI_GETFIRSTVISIBLELINE)));
 }
 
@@ -251,6 +289,7 @@ void alignViews() {
 		if (!rows) return;
 		if (line < 0) { cmp.gaps[side].push_back({ -1, rows }); return; }
 		pad(cmp.v(side), line, rows, blank);
+		cmp.padded[side] = line;
 		if (rows > kMaxPad) cmp.gaps[side].push_back({ line, rows - kMaxPad }); // line for now, row below
 	};
 	for (size_t q = cmp.segments.size(); q--;) {
@@ -277,7 +316,12 @@ void syncFrom(int side) {
 	const sptr_t top = from(SCI_GETFIRSTVISIBLELINE), x = from(SCI_GETXOFFSET);
 	if (top != cmp.top[side]) {
 		cmp.top[side] = top;
-		to(SCI_SETFIRSTVISIBLELINE, (uptr_t)cmp.fromCommon(1 - side, cmp.toCommon(side, top)));
+		if (cmp.loose()) {
+			// Match the line at the top with its counterpart, and keep the distance into blank rows below it.
+			const int64_t line = from(SCI_DOCLINEFROMVISIBLE, top), below = top - from(SCI_VISIBLEFROMDOCLINE, line);
+			const int64_t row = rowOfLine(side, line) + below, other = lineOfRow(1 - side, row);
+			to(SCI_SETFIRSTVISIBLELINE, (uptr_t)(to(SCI_VISIBLEFROMDOCLINE, other) + std::max<int64_t>(0, row - rowOfLine(1 - side, other))));
+		} else to(SCI_SETFIRSTVISIBLELINE, (uptr_t)cmp.fromCommon(1 - side, cmp.toCommon(side, top)));
 		cmp.top[1 - side] = to(SCI_GETFIRSTVISIBLELINE);
 	}
 	if (x != cmp.xoff[side]) {
@@ -294,7 +338,7 @@ std::string_view lineText(const View& v, int64_t line) {
 
 // Colours the lines on screen, and within changed lines the parts that differ. Each only once.
 void highlightVisible() {
-	constexpr size_t kMaxLine = 20000;
+	constexpr size_t kMaxLine = 100000;
 	int64_t first[2], last[2];
 	for (int s = 0; s < 2; ++s) {
 		const View& v = cmp.v(s);
@@ -311,9 +355,9 @@ void highlightVisible() {
 		for (int64_t i = std::max<int64_t>(0, first[0] - g->a0); i < both && g->a0 + i <= last[0]; ++i) {
 			if (!cmp.inlineDone.insert(partKey(g - cmp.segments.begin(), i)).second) continue;
 			const auto ta = lineText(a, g->a0 + i), tb = lineText(b, g->b0 + i);
-			if (ta.size() > kMaxLine || tb.size() > kMaxLine) continue;
 			for (auto& p : parts) p.clear();
-			try { lineDifferences(*cmp.rules[0], *cmp.rules[1], ta, tb, parts[0], parts[1]); } catch (const std::exception&) { continue; } // regex gave up
+			if (ta.size() > kMaxLine || tb.size() > kMaxLine) endsApart(ta, tb, parts[0], parts[1]);
+			else try { lineDifferences(*cmp.rules[0], *cmp.rules[1], ta, tb, parts[0], parts[1]); } catch (const std::exception&) { continue; } // regex gave up
 			for (int s = 0; s < 2; ++s) {
 				const View& v = cmp.v(s);
 				Quiet q(v, false);
@@ -351,7 +395,10 @@ void shiftLines(int side, int64_t position, int64_t delta) {
 	for (Segment& g : cmp.segments) side ? shift(g.b0, g.b1) : shift(g.a0, g.a1);
 	for (MovedLines& m : cmp.moved[side]) shift(m.from, m.to);
 	for (int64_t& l : cmp.compared[side]) if (l >= base) l = std::max(base, l + delta);
+	for (Range& r : cmp.invisible[side]) shift(r.from, r.to);
+	if (cmp.padded[side] >= base) cmp.padded[side] = std::max(base, cmp.padded[side] + delta);
 	cmp.ignoresDone[side].clear();
+	cmp.edited = true;
 }
 
 void goTo(const Segment& g) {
@@ -367,6 +414,16 @@ void goTo(const Segment& g) {
 // Shows a row of the whole comparison in the middle of the screen, with the cursor on it.
 void goToRow(int side, int64_t row) {
 	const View& v = cmp.v(side);
+	if (cmp.loose()) {
+		const int64_t line = std::min<int64_t>(lineOfRow(side, row), v(SCI_GETLINECOUNT) - 1);
+		v(SCI_SETEMPTYSELECTION, v(SCI_POSITIONFROMLINE, line));
+		v(SCI_SETFIRSTVISIBLELINE, (uptr_t)std::max<sptr_t>(0, v(SCI_VISIBLEFROMDOCLINE, line) - v(SCI_LINESONSCREEN) / 2));
+		cmp.top[side] = -1;
+		syncFrom(side);
+		SetFocus(v.hwnd);
+		highlightVisible();
+		return;
+	}
 	const int64_t top = std::max<int64_t>(0, row - v(SCI_LINESONSCREEN) / 2);
 	for (int s = 0; s < 2; ++s) {
 		cmp.v(s)(SCI_SETFIRSTVISIBLELINE, (uptr_t)cmp.fromCommon(s, top));
@@ -379,8 +436,8 @@ void goToRow(int side, int64_t row) {
 	highlightVisible();
 }
 
-void step(bool forward) {
-	if (!cmp.shown()) return;
+bool step(bool forward) {
+	if (!cmp.shown()) return false;
 	const int side = nppCall(NPPM_GETCURRENTVIEW) == cmp.viewOf[1] ? 1 : 0;
 	const View& v = cmp.v(side);
 	const int64_t line = v(SCI_LINEFROMPOSITION, v(SCI_GETCURRENTPOS));
@@ -388,12 +445,13 @@ void step(bool forward) {
 	if (forward) {
 		auto g = std::partition_point(ss.begin(), ss.end(), [&](const Segment& x) { return x.from(side) <= line; });
 		while (g != ss.end() && !g->starts) ++g;
-		if (g != ss.end()) return goTo(*g);
+		if (g != ss.end()) return goTo(*g), true;
 	} else {
 		auto g = std::partition_point(ss.begin(), ss.end(), [&](const Segment& x) { return x.from(side) < line; });
-		while (g != ss.begin()) if ((--g)->starts) return goTo(*g);
+		while (g != ss.begin()) if ((--g)->starts) return goTo(*g), true;
 	}
-	MessageBeep(MB_OK);
+	if (!dumping) MessageBeep(MB_OK);
+	return false;
 }
 
 // Finds the two files and shows them in separate views. Returns false if there is nothing to compare.
@@ -532,14 +590,7 @@ bool runCompare(int64_t& linesA, bool keepPosition) {
 		}
 		cmp.segments = layOut(a, b, hunks, pairs);
 		if (o.neverMarkIgnored) for (int s = 0; s < 2; ++s) cmp.compared[s] = std::move(index[s].line);
-		int64_t x = 0, row = 0;
-		for (Segment& g : cmp.segments) {
-			row += rowsOf(0, x, g.a0);
-			g.row = row;
-			row += std::max(rowsOf(0, g.a0, g.a1), rowsOf(1, g.b0, g.b1));
-			x = g.a1;
-		}
-		cmp.rows = row + rowsOf(0, x, cmp.v(0)(SCI_GETLINECOUNT));
+		countRows();
 		BENCH(mark("pair_lines_ms"));
 	}
 	BENCH(mark("engine_cleanup_ms"));
@@ -562,6 +613,10 @@ bool runCompare(int64_t& linesA, bool keepPosition) {
 	}
 	BENCH(mark("view_setup_ms"));
 	alignViews();
+	for (int s = 0; s < 2; ++s) {
+		cmp.length[s] = cmp.v(s)(SCI_GETLENGTH);
+		cmp.height[s] = cmp.v(s)(SCI_VISIBLEFROMDOCLINE, cmp.v(s)(SCI_GETLINECOUNT));
+	}
 	cmp.active = true;
 	if (keepPosition) {
 		cmp.v(0)(SCI_SETFIRSTVISIBLELINE, cmp.v(0)(SCI_VISIBLEFROMDOCLINE, oldTop));
@@ -648,13 +703,44 @@ void tryCompare(bool keepPosition) {
 
 // Compares again shortly after the last edit.
 UINT_PTR timer = 0;
+ULONGLONG timerDue = 0;
 void recompareLater(UINT ms) {
-	if (timer) KillTimer(nullptr, timer);
-	timer = SetTimer(nullptr, 0, ms, [](HWND, UINT, UINT_PTR id, DWORD) {
+	timerDue = GetTickCount64() + ms;
+	if (timer) return; // may be called for each of a million edits, so it only moves the time
+	timer = SetTimer(nullptr, 0, 100, [](HWND, UINT, UINT_PTR id, DWORD) {
+		if (GetTickCount64() < timerDue) return;
 		KillTimer(nullptr, id);
 		timer = 0;
-		if (cmp.shown() && settings.autoRecompare) tryCompare(true);
+		if (cmp.present() && (settings.autoRecompare || cmp.stale)) tryCompare(true);
 	});
+}
+
+// Reloading a file and Replace All change the text without telling plugins about each edit. Compare again then.
+bool stillValid() {
+	if (!cmp.present()) return false;
+	for (int s = 0; s < 2 && !cmp.stale; ++s)
+		cmp.stale = cmp.v(s)(SCI_GETLENGTH) != cmp.length[s] || (cmp.padded[s] >= 0 && !cmp.v(s)(SCI_ANNOTATIONGETLINES, cmp.padded[s]));
+	if (cmp.stale) recompareLater(200);
+	return !cmp.stale;
+}
+
+// Notepad++ resets styles, and Scintilla forgets hidden lines, when a view shows another file or language. Files that
+// are not being compared get the user's own wrapping.
+void settleViews() {
+	setupStyles();
+	for (int s = 0; s < 2; ++s) {
+		const View& v = cmp.v(s);
+		const bool ours = v(SCI_GETDOCPOINTER) == cmp.doc[s];
+		v(SCI_SETWRAPMODE, ours ? SC_WRAP_NONE : cmp.wrap[s]);
+		v(SCI_SETCARETLINEFRAME, ours && !cmp.frame[s] ? 1 : cmp.frame[s]);
+		if (ours) for (const Range& r : cmp.invisible[s]) if (v(SCI_GETLINEVISIBLE, r.from)) v(SCI_HIDELINES, r.from, r.to - 1);
+	}
+	if (stillValid()) {
+		const int side = nppCall(NPPM_GETCURRENTVIEW) == cmp.viewOf[1] ? 1 : 0;
+		cmp.top[side] = cmp.xoff[side] = -1;
+		syncFrom(side);
+		highlightVisible();
+	}
 }
 
 void cmdSetFirst() { firstBuffer = (uptr_t)nppCall(NPPM_GETCURRENTBUFFERID); }
@@ -663,11 +749,11 @@ void cmdClear() { clearCompare(); }
 void cmdNext() { step(true); }
 void cmdPrev() { step(false); }
 void cmdOptions() {
-	if (DialogBoxParamW(module, MAKEINTRESOURCEW(IDD_OPTIONS), npp._nppHandle, optionsProc, 0) == 1 && cmp.shown()) tryCompare(true);
+	if (DialogBoxParamW(module, MAKEINTRESOURCEW(IDD_OPTIONS), npp._nppHandle, optionsProc, 0) == 1 && cmp.present()) tryCompare(true);
 }
 void toggle(bool Options::* option) { settings.*option = !(settings.*option); settings.save(); checkMenu(); }
-void cmdBookmarks() { toggle(&Options::bookmarkSync); if (cmp.shown()) tryCompare(true); }
-void cmdAuto() { toggle(&Options::autoRecompare); if (cmp.shown() && settings.autoRecompare) tryCompare(true); }
+void cmdBookmarks() { toggle(&Options::bookmarkSync); if (cmp.present()) tryCompare(true); }
+void cmdAuto() { toggle(&Options::autoRecompare); if (cmp.present() && settings.autoRecompare) tryCompare(true); }
 void cmdNavBar() {
 	if (!ready) return; // Notepad++ reopens the panels of the last session at startup
 	toggle(&Options::navBar);
@@ -726,12 +812,25 @@ extern "C" __declspec(dllexport) void beNotified(SCNotification* n) {
 		if (cmp.active) { setupStyles(); navBar.refresh(); }
 		break;
 	case SCN_UPDATEUI:
-		if (cmp.shown()) for (int s = 0; s < 2; ++s) if (n->nmhdr.hwndFrom == cmp.v(s).hwnd) { syncFrom(s); highlightVisible(); navBar.scrolled(); }
+		if (stillValid()) for (int s = 0; s < 2; ++s) if (n->nmhdr.hwndFrom == cmp.v(s).hwnd) {
+			if (cmp.edited) { cmp.edited = false; countRows(); navBar.refresh(); }
+			syncFrom(s);
+			highlightVisible();
+			navBar.scrolled();
+		}
+		break;
+	case NPPN_BUFFERACTIVATED:
+	case NPPN_LANGCHANGED:
+		if (cmp.active) settleViews();
+		break;
+	case NPPN_GLOBALMODIFIED:
+		if (cmp.active) for (uptr_t b : cmp.buffer) if ((uptr_t)n->nmhdr.hwndFrom == b) { cmp.stale = true; recompareLater(200); }
 		break;
 	case SCN_MODIFIED:
 		if (cmp.active && (n->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) for (int s = 0; s < 2; ++s)
 			if (n->nmhdr.hwndFrom == cmp.v(s).hwnd && cmp.v(s)(SCI_GETDOCPOINTER) == cmp.doc[s]) {
-				if (n->linesAdded) { shiftLines(s, n->position, n->linesAdded); navBar.refresh(); }
+				cmp.length[s] += n->modificationType & SC_MOD_INSERTTEXT ? n->length : -n->length;
+				if (n->linesAdded) shiftLines(s, n->position, n->linesAdded);
 				if (settings.autoRecompare) recompareLater(n->linesAdded ? 500 : 1000);
 			}
 		break;
