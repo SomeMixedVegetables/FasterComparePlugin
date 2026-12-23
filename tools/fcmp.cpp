@@ -72,7 +72,11 @@ static int fuzz(int iters, unsigned seed) {
 		if (t % 10 == 0) b.insert(b.begin() + rng() % (b.size() + 1), 300, 12345); // a block larger than the search budget
 		if (t % 10 == 5 && b.size() > 50) std::rotate(b.begin(), b.begin() + rng() % b.size(), b.end());
 		const int m = (int)b.size();
-		const auto hs = Differ(a.data(), n, b.data(), m, 1 + t % 4).run();
+		auto hs = Differ(a.data(), n, b.data(), m, 1 + t % 4).run();
+		const int64_t before = cost(hs);
+		if (t & 1) joinUp(hs, a.data(), b.data());
+		slideDown(hs, a.data(), n, b.data(), m);
+		if (cost(hs) != before) { printf("FAIL: sliding changed the diff at iteration %d (seed %u)\n", t, seed); return 1; }
 		if (!valid(hs, n, m, [&](int64_t i, int64_t j) { return a[i] == b[j]; })) {
 			printf("FAIL: invalid diff at iteration %d (seed %u)\n", t, seed); return 1;
 		}

@@ -5,6 +5,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -27,64 +28,119 @@ inline uint64_t hashBytes(const char* p, size_t n) {
 	return mulFold(h ^ k1, k0);
 }
 
+// Runs f(index) for 0..count-1 on up to `threads` threads. An exception in any of them reaches the caller.
+template <class F> void parallelFor(unsigned threads, size_t count, F f) {
+	std::atomic<size_t> next = 0;
+	std::exception_ptr error;
+	std::atomic_flag failed;
+	auto work = [&] {
+		try { for (size_t q; (q = next++) < count;) f(q); }
+		catch (...) { if (!failed.test_and_set()) error = std::current_exception(); next = count; }
+	};
+	{
+		std::vector<std::jthread> pool;
+		for (unsigned t = 1; t < threads && t < count; ++t) pool.emplace_back(work);
+		work();
+	}
+	if (error) std::rethrow_exception(error);
+}
+
+// Calls f(begin, end) for each line of [pos, end), line ending included. With splitCR a CR that is not part of
+// CRLF also ends a line, as in Scintilla (costs an extra scan).
+template <class F> void forEachLine(const char* data, size_t size, size_t pos, size_t end, bool splitCR, F f) {
+	while (pos < end) {
+		const void* nl = memchr(data + pos, '\n', end - pos);
+		const size_t stop = nl ? (const char*)nl - data + 1 : end;
+		if (splitCR) {
+			const void* cr;
+			while (pos < stop && (cr = memchr(data + pos, '\r', stop - pos))) {
+				const size_t next = (const char*)cr - data + 1;
+				if (next < size && data[next] == '\n') break;
+				f(pos, next);
+				pos = next;
+			}
+			if (pos == stop) continue;
+		}
+		f(pos, stop);
+		pos = stop;
+	}
+}
+
+// Hashes whole lines and keeps all of them.
+struct WholeLine {
+	static constexpr bool drops = false;
+	bool operator()(const char* p, size_t n, uint64_t& h) const { h = hashBytes(p, n); return true; }
+};
+
 // Start offset and content hash (EOL included) of every line.
 struct LineIndex {
-	const char* text = nullptr;
-	int64_t count = 0;
+	int64_t count = 0; // lines taking part in the comparison
+	int64_t lines = 0; // lines in the file
+	bool splitCR = false;
 	std::unique_ptr<uint64_t[]> hash;
-	std::unique_ptr<uint64_t[]> start; // count + 1 entries
+	std::unique_ptr<uint64_t[]> start; // count + 1 entries, if asked for
+	std::vector<int64_t> line;         // line number of each compared line; empty if all lines take part
 
-	// splitCR: also end lines at a CR that is not part of CRLF, as Scintilla does (costs an extra scan).
-	void build(const char* data, size_t size, unsigned threads, bool splitCR = false, bool keepStarts = true) {
-		text = data;
-		threads = (unsigned)std::clamp<size_t>(size >> 20, 1, std::max(1u, threads));
-		std::vector<size_t> cut(threads + 1, size);
+	int64_t lineOf(int64_t i) const { return line.empty() ? i : line[i]; }
+
+	// hasher(text, length, hash) returns false to leave a line out of the comparison.
+	template <class H = WholeLine> void build(const char* data, size_t size, unsigned threads, bool loneCR = false, bool keepStarts = true, const H& hasher = {}) {
+		splitCR = loneCR;
+		line.clear();
+		const size_t n = std::clamp<size_t>(size >> 20, 1, std::max(1u, threads));
+		std::vector<size_t> cut(n + 1, size);
 		cut[0] = 0;
-		for (unsigned t = 1; t < threads; ++t) {
-			const size_t from = std::max(cut[t - 1], size / threads * t);
+		for (size_t t = 1; t < n; ++t) {
+			const size_t from = std::max(cut[t - 1], size / n * t);
 			const void* nl = from < size ? memchr(data + from, '\n', size - from) : nullptr;
 			cut[t] = nl ? (const char*)nl - data + 1 : size;
 		}
-		struct Part { std::vector<uint64_t> h, s; };
-		std::vector<Part> parts(threads);
-		run(threads, [&](unsigned t) {
-			Part& p = parts[t];
-			p.h.reserve((cut[t + 1] - cut[t]) / 40 + 16); if (keepStarts) p.s.reserve(p.h.capacity());
-			for (size_t pos = cut[t]; pos < cut[t + 1];) {
-				const void* nl = memchr(data + pos, '\n', cut[t + 1] - pos);
-				const size_t end = nl ? (const char*)nl - data + 1 : cut[t + 1];
-				if (splitCR) {
-					const void* cr;
-					while (pos < end && (cr = memchr(data + pos, '\r', end - pos))) {
-						const size_t next = (const char*)cr - data + 1;
-						if (next < size && data[next] == '\n') break;
-						if (keepStarts) p.s.push_back(pos); p.h.push_back(hashBytes(data + pos, next - pos));
-						pos = next;
-					}
-					if (pos == end) continue;
+		struct Part { std::vector<uint64_t> h, s; std::vector<int64_t> l; int64_t lines = 0; };
+		std::vector<Part> parts(n);
+		parallelFor((unsigned)n, n, [&](size_t t) {
+			Part p;
+			p.h.reserve((cut[t + 1] - cut[t]) / 40 + 16);
+			if (keepStarts) p.s.reserve(p.h.capacity());
+			const H mine = hasher; // own copy: hashers may keep scratch buffers
+			forEachLine(data, size, cut[t], cut[t + 1], splitCR, [&](size_t from, size_t to) {
+				uint64_t h;
+				if (mine(data + from, to - from, h)) {
+					p.h.push_back(h);
+					if (keepStarts) p.s.push_back(from);
+					if constexpr (H::drops) p.l.push_back(p.lines);
 				}
-				if (keepStarts) p.s.push_back(pos); p.h.push_back(hashBytes(data + pos, end - pos));
-				pos = end;
-			}
+				++p.lines;
+			});
+			parts[t] = std::move(p);
 		});
-		std::vector<int64_t> base(threads + 1, 0);
-		for (unsigned t = 0; t < threads; ++t) base[t + 1] = base[t] + (int64_t)parts[t].h.size();
-		count = base[threads];
+		std::vector<int64_t> base(n + 1, 0), first(n + 1, 0);
+		for (size_t t = 0; t < n; ++t) { base[t + 1] = base[t] + (int64_t)parts[t].h.size(); first[t + 1] = first[t] + parts[t].lines; }
+		count = base[n]; lines = first[n];
 		hash = std::make_unique_for_overwrite<uint64_t[]>(count + 1);
 		start = keepStarts ? std::make_unique_for_overwrite<uint64_t[]>(count + 1) : nullptr;
-		run(threads, [&](unsigned t) {
+		if (count != lines) line.resize(count);
+		parallelFor((unsigned)n, n, [&](size_t t) {
 			std::copy(parts[t].h.begin(), parts[t].h.end(), hash.get() + base[t]);
 			if (keepStarts) std::copy(parts[t].s.begin(), parts[t].s.end(), start.get() + base[t]);
+			if (!line.empty()) for (size_t q = 0; q < parts[t].l.size(); ++q) line[base[t] + q] = parts[t].l[q] + first[t];
 			parts[t] = {};
 		});
 		if (keepStarts) start[count] = size;
 	}
 
-private:
-	template <class F> static void run(unsigned n, F f) {
-		std::vector<std::jthread> pool;
-		for (unsigned t = 1; t < n; ++t) pool.emplace_back(f, t);
-		f(0);
+	// Leaves out the lines in the given sorted ranges [first, second).
+	void drop(const std::vector<std::pair<int64_t, int64_t>>& ranges) {
+		if (ranges.empty()) return;
+		if (line.empty()) { line.resize(count); for (int64_t i = 0; i < count; ++i) line[i] = i; }
+		int64_t kept = 0;
+		auto r = ranges.begin();
+		for (int64_t i = 0; i < count; ++i) {
+			while (r != ranges.end() && r->second <= line[i]) ++r;
+			if (r != ranges.end() && r->first <= line[i]) continue;
+			hash[kept] = hash[i]; line[kept++] = line[i];
+		}
+		count = kept;
+		line.resize(count);
 	}
 };
 
@@ -263,20 +319,11 @@ class Differ {
 		// Many small batches, because boxes differ widely in cost.
 		const size_t batches = std::min<size_t>(boxes, threads * 16);
 		std::vector<std::vector<Hunk>> part(batches);
-		std::atomic<size_t> next = 0;
-		auto work = [&] {
+		parallelFor(threads, batches, [&](size_t t) {
 			Differ d(A, na, B, nb, 1);
-			for (size_t t; (t = next++) < batches;) {
-				d.out.clear();
-				solveRange(d, boxes * t / batches, boxes * (t + 1) / batches);
-				part[t] = d.out;
-			}
-		};
-		{
-			std::vector<std::jthread> pool;
-			for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
-			work();
-		}
+			solveRange(d, boxes * t / batches, boxes * (t + 1) / batches);
+			part[t] = std::move(d.out);
+		});
 		for (auto& p : part) for (const Hunk& h : p) add(h.a0, h.a1, h.b0, h.b1);
 	}
 
@@ -286,5 +333,42 @@ public:
 
 	std::vector<Hunk> run() { solve(0, na, 0, nb, 0); return std::move(out); }
 };
+
+// Where an added or removed block could equally start later, moves it down as far as it goes, so that blocks begin
+// with their distinctive line ("}" and blank lines tend to come last). Blocks that meet are joined.
+inline void slideDown(std::vector<Hunk>& hs, const uint64_t* A, int64_t na, const uint64_t* B, int64_t nb) {
+	size_t kept = 0;
+	for (size_t q = hs.size(); q--;) { // from the end, so each block knows where the next one finally starts
+		Hunk h = hs[q];
+		const bool last = kept == 0;
+		const int64_t endA = last ? na : hs[hs.size() - kept].a0;
+		if (h.a0 == h.a1) { const int64_t d = [&] { int64_t s = 0; while (h.a1 + s < endA && B[h.b0 + s] == B[h.b1 + s]) ++s; return s; }(); h.a0 += d; h.a1 += d; h.b0 += d; h.b1 += d; }
+		else if (h.b0 == h.b1) { int64_t s = 0; while (h.a1 + s < endA && A[h.a0 + s] == A[h.a1 + s]) ++s; h.a0 += s; h.a1 += s; h.b0 += s; h.b1 += s; }
+		if (!last && h.a1 == endA) { Hunk& n = hs[hs.size() - kept]; n.a0 = h.a0; n.b0 = h.b0; }
+		else hs[hs.size() - ++kept] = h;
+	}
+	hs.erase(hs.begin(), hs.end() - kept);
+	(void)nb;
+}
+
+// Joins an added or removed block with the difference before it when it can move up over everything between them:
+// "[over] the [lazy dog the] quick" reads better as "[over the lazy dog] the quick".
+inline void joinUp(std::vector<Hunk>& hs, const uint64_t* A, const uint64_t* B) {
+	size_t kept = 0;
+	for (size_t q = 0; q < hs.size(); ++q) {
+		Hunk h = hs[q];
+		if (kept && (h.a0 == h.a1) != (h.b0 == h.b1)) {
+			Hunk& p = hs[kept - 1];
+			const bool inB = h.a0 == h.a1;
+			const uint64_t* e = inB ? B : A;
+			const int64_t from = inB ? h.b0 : h.a0, to = inB ? h.b1 : h.a1, gap = h.a0 - p.a1;
+			int64_t s = 0;
+			while (s < gap && e[from - 1 - s] == e[to - 1 - s]) ++s;
+			if (s == gap) { p.a1 = h.a1 - gap; p.b1 = h.b1 - gap; continue; }
+		}
+		hs[kept++] = h;
+	}
+	hs.resize(kept);
+}
 
 }

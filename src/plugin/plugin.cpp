@@ -1,6 +1,7 @@
 // FasterCompare - Notepad++ plugin: side-by-side compare of two open files, built for very large files.
 #define NOMINMAX
 #include <windows.h>
+#include <windowsx.h>
 #include <algorithm>
 #include <cstdlib>
 #include <future>
@@ -9,8 +10,10 @@
 #include <unordered_set>
 #include <vector>
 #include "PluginInterface.h"
+#include "Docking.h"
 #include "menuCmdID.h"
-#include "../engine/fastdiff.h"
+#include "resource.h"
+#include "../engine/results.h"
 
 #ifdef FASTCMP_BENCH
 #include "../../bench/BenchTimers.h"
@@ -24,7 +27,10 @@ using namespace fastdiff;
 namespace {
 
 constexpr wchar_t kName[] = L"FasterCompare";
+constexpr int DMN_CLOSE = 1050 + 1; // from Notepad++'s dockingResource.h
 NppData npp;
+HINSTANCE module;
+bool ready = false; // Notepad++ has started
 
 struct View {
 	HWND hwnd = nullptr;
@@ -39,7 +45,8 @@ struct View {
 	}
 } view[2];
 
-int markAdded = -1, markRemoved = -1, markChanged = -1, indicInline = -1;
+int markAdded = -1, markRemoved = -1, markChanged = -1, markMoved = -1;
+int indicInline = -1, indicMoved = -1, indicIgnored = -1;
 uptr_t firstBuffer = 0;
 
 // Rows that should be blank on one side but are not in the editor: Scintilla cannot pad above line 0, and stores the
@@ -54,8 +61,14 @@ struct Compared {
 	uptr_t buffer[2] {};
 	sptr_t wrap[2] {}, frame[2] {}, top[2] {}, xoff[2] {};
 	std::vector<Gap> gaps[2];
-	std::vector<Hunk> hunks;
-	std::unordered_set<uint64_t> marked[2], inlineDone; // keyed by hunk and offset, so they survive edits elsewhere
+	std::vector<Segment> segments;
+	int64_t rows = 0;                      // of the whole comparison, blank ones included
+	std::vector<MovedLines> moved[2];
+	std::vector<Range> invisible[2];       // folded or hidden lines that are being ignored
+	std::vector<int64_t> compared[2];      // lines that took part, if some did not and that matters for colouring
+	std::shared_ptr<const Rules> rules[2];
+	std::unordered_set<uint64_t> marked[2], inlineDone; // keyed by segment and offset, so they survive edits elsewhere
+	std::unordered_set<int64_t> ignoresDone[2];
 	const View& v(int side) const { return view[viewOf[side]]; }
 	// Common rows count every blank row, so matching lines have the same common row on both sides.
 	int64_t toCommon(int side, int64_t row) const {
@@ -82,6 +95,27 @@ bool dumping = false; // no dialogs while a test tool is driving
 constexpr bool dumping = false;
 #endif
 void say(const wchar_t* text) { if (dumping) return; MessageBoxW(npp._nppHandle, text, kName, MB_OK | MB_ICONINFORMATION); }
+
+// Lines from..to-1 of a side that are on display.
+int64_t rowsOf(int side, int64_t from, int64_t to) {
+	int64_t n = to - from;
+	const auto& hidden = cmp.invisible[side];
+	if (hidden.empty()) return n;
+	for (auto r = std::partition_point(hidden.begin(), hidden.end(), [&](const Range& x) { return x.to <= from; }); r != hidden.end() && r->from < to; ++r)
+		n -= std::min(r->to, to) - std::max(r->from, from);
+	return n;
+}
+int64_t commonRows() { return cmp.rows; }
+int64_t topRow() { // a side standing still at a gap reports the end of it, so the lower one is right
+	return std::min(cmp.toCommon(0, cmp.v(0)(SCI_GETFIRSTVISIBLELINE)), cmp.toCommon(1, cmp.v(1)(SCI_GETFIRSTVISIBLELINE)));
+}
+
+constexpr int kNavBarCommand = 10, kBookmarkCommand = 8, kAutoCommand = 9; // positions in the menu below
+void checkMenu();
+void navBarClosed();
+
+#include "settings.h"
+#include "navbar.h"
 
 // Suspends painting and change notifications (which every plugin would otherwise receive) for bulk updates.
 class Quiet {
@@ -113,17 +147,25 @@ void setupStyles() {
 		const std::pair<int, COLORREF> marks[] = {
 			{ markAdded, dark ? RGB(20, 75, 30) : RGB(205, 255, 205) },
 			{ markRemoved, dark ? RGB(95, 30, 30) : RGB(255, 210, 210) },
-			{ markChanged, dark ? RGB(80, 75, 20) : RGB(255, 245, 190) } };
+			{ markChanged, dark ? RGB(80, 75, 20) : RGB(255, 245, 190) },
+			{ markMoved, dark ? RGB(28, 60, 100) : RGB(205, 228, 255) } };
 		for (auto [m, color] : marks) { v(SCI_MARKERDEFINE, m, SC_MARK_BACKGROUND); v(SCI_MARKERSETBACK, m, color); }
-		v(SCI_INDICSETSTYLE, indicInline, INDIC_FULLBOX);
-		v(SCI_INDICSETFORE, indicInline, dark ? RGB(255, 170, 40) : RGB(255, 130, 0));
-		v(SCI_INDICSETALPHA, indicInline, 110);
-		v(SCI_INDICSETOUTLINEALPHA, indicInline, 110);
-		v(SCI_INDICSETUNDER, indicInline, 1);
+		const std::pair<int, COLORREF> indicators[] = {
+			{ indicInline, dark ? RGB(255, 170, 40) : RGB(255, 130, 0) },
+			{ indicMoved, dark ? RGB(90, 160, 255) : RGB(50, 120, 240) },
+			{ indicIgnored, RGB(140, 140, 140) } };
+		for (auto [i, color] : indicators) {
+			v(SCI_INDICSETSTYLE, i, INDIC_FULLBOX);
+			v(SCI_INDICSETFORE, i, color);
+			v(SCI_INDICSETALPHA, i, 110);
+			v(SCI_INDICSETOUTLINEALPHA, i, 110);
+			v(SCI_INDICSETUNDER, i, 1);
+		}
 	}
 }
 
-void clearCompare() {
+void clearCompare(bool keepBar = false) {
+	if (!keepBar) navBar.show(false);
 	if (!cmp.active) return;
 	cmp.active = false;
 	for (int s = 0; s < 2; ++s) {
@@ -132,22 +174,24 @@ void clearCompare() {
 		if (v(SCI_GETDOCPOINTER) != cmp.doc[s]) continue; // closed meanwhile
 		Quiet q(v, true);
 		v(SCI_ANNOTATIONCLEARALL);
-		for (int m : { markAdded, markRemoved, markChanged }) v(SCI_MARKERDELETEALL, m);
-		v(SCI_SETINDICATORCURRENT, indicInline);
-		v(SCI_INDICATORCLEARRANGE, 0, v(SCI_GETLENGTH));
+		for (int m : { markAdded, markRemoved, markChanged, markMoved }) v(SCI_MARKERDELETEALL, m);
+		for (int i : { indicInline, indicMoved, indicIgnored }) {
+			v(SCI_SETINDICATORCURRENT, i);
+			v(SCI_INDICATORCLEARRANGE, 0, v(SCI_GETLENGTH));
+		}
 		v(SCI_SETWRAPMODE, cmp.wrap[s]);
 		v(SCI_SETCARETLINEFRAME, cmp.frame[s]);
 	}
 	cmp = {};
 }
 
-void indexView(const View& v, LineIndex& index) {
+template <class H> void indexView(const View& v, LineIndex& index, const H& hasher) {
 	const size_t size = (size_t)v(SCI_GETLENGTH);
 	const char* text = (const char*)v(SCI_GETCHARACTERPOINTER); // the document itself, not a copy
 	const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
-	index.build(text, size, threads, false, false);
+	index.build(text, size, threads, false, false, hasher);
 	const bool emptyLast = !size || text[size - 1] == '\n' || text[size - 1] == '\r';
-	if (index.count + emptyLast != v(SCI_GETLINECOUNT)) index.build(text, size, threads, true, false); // has lone CRs
+	if (index.lines + emptyLast != v(SCI_GETLINECOUNT)) index.build(text, size, threads, true, false, hasher); // has lone CRs
 }
 
 // Puts blank rows below a line. Scintilla shows an annotation of n-1 newlines as n rows.
@@ -157,22 +201,31 @@ void pad(const View& v, int64_t line, int64_t rows, std::string& blank) {
 	v(SCI_ANNOTATIONSETTEXT, line, (sptr_t)blank.c_str());
 }
 
-uint64_t partKey(int64_t hunk, int64_t offset) { return (uint64_t)hunk << 32 | (uint64_t)offset; }
+uint64_t partKey(int64_t segment, int64_t offset) { return (uint64_t)segment << 32 | (uint64_t)offset; }
 
-// Colours the changed lines among lines first..last of one side. Done as they come on screen, a part of a hunk at a time.
+// Colours the different lines among lines first..last of one side. Done as they come on screen, a part of a segment
+// at a time.
 void markLines(int side, int64_t first, int64_t last) {
 	constexpr int64_t kPart = 1024;
 	const View& v = cmp.v(side);
-	auto lo = [&](const Hunk& h) { return side ? h.b0 : h.a0; };
-	auto hi = [&](const Hunk& h) { return side ? h.b1 : h.a1; };
-	auto& hs = cmp.hunks;
-	for (auto h = std::partition_point(hs.begin(), hs.end(), [&](const Hunk& x) { return hi(x) <= first; }); h != hs.end() && lo(*h) <= last; ++h) {
-		const int64_t len = hi(*h) - lo(*h), both = std::min(h->a1 - h->a0, h->b1 - h->b0);
-		for (int64_t p = std::max<int64_t>(0, first - lo(*h)) / kPart; p * kPart < len && lo(*h) + p * kPart <= last; ++p) {
-			if (!cmp.marked[side].insert(partKey(h - hs.begin(), p)).second) continue;
+	const auto& ss = cmp.segments;
+	const auto& moved = cmp.moved[side];
+	const auto& compared = cmp.compared[side];
+	for (auto g = std::partition_point(ss.begin(), ss.end(), [&](const Segment& x) { return x.to(side) <= first; }); g != ss.end() && g->from(side) <= last; ++g) {
+		if (g->kind == Kind::Ignored) continue;
+		const int64_t len = g->size(side);
+		for (int64_t p = std::max<int64_t>(0, first - g->from(side)) / kPart; p * kPart < len && g->from(side) + p * kPart <= last; ++p) {
+			if (!cmp.marked[side].insert(partKey(g - ss.begin(), p)).second) continue;
 			Quiet q(v, false);
-			for (int64_t i = p * kPart; i < std::min(len, (p + 1) * kPart); ++i)
-				v(SCI_MARKERADD, lo(*h) + i, i < both ? markChanged : side ? markAdded : markRemoved);
+			int64_t line = g->from(side) + p * kPart;
+			const int64_t end = std::min(g->to(side), line + kPart);
+			auto m = std::partition_point(moved.begin(), moved.end(), [&](const MovedLines& x) { return x.to <= line; });
+			for (; line < end; ++line) {
+				if (!compared.empty() && !std::binary_search(compared.begin(), compared.end(), line)) continue; // ignored: left plain
+				while (m != moved.end() && m->to <= line) ++m;
+				const bool isMoved = g->kind == Kind::Different && m != moved.end() && m->from <= line;
+				v(SCI_MARKERADD, line, g->kind == Kind::Changed ? markChanged : isMoved ? markMoved : side ? markAdded : markRemoved);
+			}
 		}
 	}
 }
@@ -181,24 +234,35 @@ void markLines(int side, int64_t first, int64_t last) {
 // takes about a second for 7 million lines. Changing a fold flag builds the same table without touching the
 // window, so it can run on another thread while this one is busy elsewhere.
 void prepareHeights(const View& v) {
-	v(SCI_SETFOLDEXPANDED, 0, 0);
-	v(SCI_SETFOLDEXPANDED, 0, 1);
+	const sptr_t was = v(SCI_GETFOLDEXPANDED, 0);
+	v(SCI_SETFOLDEXPANDED, 0, !was);
+	v(SCI_SETFOLDEXPANDED, 0, was);
 }
 
 void alignViews() {
-	const View &a = cmp.v(0), &b = cmp.v(1);
 	std::string blank;
-	for (const View* v : { &a, &b }) v->operator()(SCI_ANNOTATIONSETVISIBLE, ANNOTATION_STANDARD);
-	for (size_t q = cmp.hunks.size(); q--;) {
-		const Hunk& h = cmp.hunks[q];
-		const int64_t extra = (h.b1 - h.b0) - (h.a1 - h.a0), rows = std::abs(extra);
+	for (int s = 0; s < 2; ++s) cmp.v(s)(SCI_ANNOTATIONSETVISIBLE, ANNOTATION_STANDARD);
+	// Neighbouring segments can need padding below the same line, which holds only one block, so add those up.
+	Gap due[2] { { -2, 0 }, { -2, 0 } };
+	auto flush = [&](int side) {
+		const auto [line, rows] = due[side];
+		due[side] = { -2, 0 };
+		if (!rows) return;
+		if (line < 0) { cmp.gaps[side].push_back({ -1, rows }); return; }
+		pad(cmp.v(side), line, rows, blank);
+		if (rows > kMaxPad) cmp.gaps[side].push_back({ line, rows - kMaxPad }); // line for now, row below
+	};
+	for (size_t q = cmp.segments.size(); q--;) {
+		const Segment& g = cmp.segments[q];
+		const int64_t extra = rowsOf(1, g.b0, g.b1) - rowsOf(0, g.a0, g.a1);
 		if (!extra) continue;
 		const int side = extra > 0 ? 0 : 1;
-		const int64_t end = side ? h.b1 : h.a1; // the padding goes below line end - 1
-		if (end) pad(cmp.v(side), end - 1, rows, blank);
-		if (!end) cmp.gaps[side].push_back({ -1, rows });
-		else if (rows > kMaxPad) cmp.gaps[side].push_back({ end - 1, rows - kMaxPad }); // line for now, row below
+		int64_t line = g.to(side) - 1; // the padding goes below this line
+		if (!cmp.invisible[side].empty()) while (line >= 0 && !cmp.v(side)(SCI_GETLINEVISIBLE, line)) --line;
+		if (line != due[side].at) { flush(side); due[side].at = line; }
+		due[side].rows += std::abs(extra);
 	}
+	flush(0); flush(1);
 	for (int s = 0; s < 2; ++s) {
 		std::reverse(cmp.gaps[s].begin(), cmp.gaps[s].end());
 		// Halfway down the block, so that only blank rows are on screen while this side stands still.
@@ -222,76 +286,95 @@ void syncFrom(int side) {
 	}
 }
 
-struct Tokens { std::vector<uint64_t> hash; std::vector<int64_t> start; };
-
-Tokens tokenize(const View& v, int64_t line) {
+std::string_view lineText(const View& v, int64_t line) {
 	const int64_t s = v(SCI_POSITIONFROMLINE, line), e = v(SCI_GETLINEENDPOSITION, line);
-	const char* p = (const char*)v(SCI_GETRANGEPOINTER, s, e - s);
-	auto word = [](unsigned char c) { return c >= 0x80 || c == '_' || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z'); };
-	Tokens t;
-	for (int64_t i = 0; i < e - s;) {
-		int64_t j = i + 1;
-		if (word(p[i])) while (j < e - s && word(p[j])) ++j;
-		t.hash.push_back(hashBytes(p + i, j - i)); t.start.push_back(s + i);
-		i = j;
-	}
-	t.start.push_back(e);
-	return t;
+	return e > s ? std::string_view((const char*)v(SCI_GETRANGEPOINTER, s, e - s), (size_t)(e - s)) : std::string_view();
 }
 
-// Highlights the differing words of changed lines currently on screen, once per line.
+// Colours the lines on screen, and within changed lines the parts that differ. Each only once.
 void highlightVisible() {
-	constexpr int64_t kMaxLine = 20000;
-	const View &a = cmp.v(0), &b = cmp.v(1);
-	const sptr_t top = a(SCI_GETFIRSTVISIBLELINE);
-	const int64_t first = a(SCI_DOCLINEFROMVISIBLE, top), last = a(SCI_DOCLINEFROMVISIBLE, top + a(SCI_LINESONSCREEN)) + 1;
+	constexpr size_t kMaxLine = 20000;
+	int64_t first[2], last[2];
 	for (int s = 0; s < 2; ++s) {
 		const View& v = cmp.v(s);
 		const sptr_t t = v(SCI_GETFIRSTVISIBLELINE);
-		markLines(s, v(SCI_DOCLINEFROMVISIBLE, t), v(SCI_DOCLINEFROMVISIBLE, t + v(SCI_LINESONSCREEN)) + 1);
+		first[s] = v(SCI_DOCLINEFROMVISIBLE, t); last[s] = v(SCI_DOCLINEFROMVISIBLE, t + v(SCI_LINESONSCREEN)) + 1;
+		markLines(s, first[s], last[s]);
 	}
-	auto h = std::partition_point(cmp.hunks.begin(), cmp.hunks.end(), [&](const Hunk& x) { return x.a1 <= first; });
-	for (; h != cmp.hunks.end() && h->a0 <= last; ++h) {
-		const int64_t both = std::min(h->a1 - h->a0, h->b1 - h->b0);
-		for (int64_t i = std::max<int64_t>(0, first - h->a0); i < both && h->a0 + i <= last; ++i) {
-			const int64_t la = h->a0 + i, lb = h->b0 + i;
-			if (!cmp.inlineDone.insert(partKey(h - cmp.hunks.begin(), i)).second) continue;
-			if (a(SCI_LINELENGTH, la) > kMaxLine || b(SCI_LINELENGTH, lb) > kMaxLine) continue;
-			const Tokens ta = tokenize(a, la), tb = tokenize(b, lb);
-			const auto parts = Differ(ta.hash.data(), (int64_t)ta.hash.size(), tb.hash.data(), (int64_t)tb.hash.size()).run();
-			Quiet qa(a, false), qb(b, false);
-			a(SCI_SETINDICATORCURRENT, indicInline); b(SCI_SETINDICATORCURRENT, indicInline);
-			for (const Hunk& p : parts) {
-				if (p.a1 > p.a0) a(SCI_INDICATORFILLRANGE, ta.start[p.a0], ta.start[p.a1] - ta.start[p.a0]);
-				if (p.b1 > p.b0) b(SCI_INDICATORFILLRANGE, tb.start[p.b0], tb.start[p.b1] - tb.start[p.b0]);
+	const View &a = cmp.v(0), &b = cmp.v(1);
+	std::vector<Mark> parts[2];
+	auto g = std::partition_point(cmp.segments.begin(), cmp.segments.end(), [&](const Segment& x) { return x.a1 <= first[0]; });
+	for (; g != cmp.segments.end() && g->a0 <= last[0]; ++g) {
+		if (g->kind != Kind::Changed) continue;
+		const int64_t both = std::min(g->a1 - g->a0, g->b1 - g->b0);
+		for (int64_t i = std::max<int64_t>(0, first[0] - g->a0); i < both && g->a0 + i <= last[0]; ++i) {
+			if (!cmp.inlineDone.insert(partKey(g - cmp.segments.begin(), i)).second) continue;
+			const auto ta = lineText(a, g->a0 + i), tb = lineText(b, g->b0 + i);
+			if (ta.size() > kMaxLine || tb.size() > kMaxLine) continue;
+			for (auto& p : parts) p.clear();
+			try { lineDifferences(*cmp.rules[0], *cmp.rules[1], ta, tb, parts[0], parts[1]); } catch (const std::exception&) { continue; } // regex gave up
+			for (int s = 0; s < 2; ++s) {
+				const View& v = cmp.v(s);
+				Quiet q(v, false);
+				const int64_t start = v(SCI_POSITIONFROMLINE, s ? g->b0 + i : g->a0 + i);
+				for (const Mark& m : parts[s]) { v(SCI_SETINDICATORCURRENT, m.moved ? indicMoved : indicInline); v(SCI_INDICATORFILLRANGE, start + m.from, m.to - m.from); }
 			}
+		}
+	}
+	if (cmp.rules[0]->usesRegex() && cmp.rules[0]->o.regexHighlight) for (int s = 0; s < 2; ++s) {
+		const View& v = cmp.v(s);
+		Quiet q(v, false);
+		v(SCI_SETINDICATORCURRENT, indicIgnored);
+		for (int64_t line = first[s]; line <= std::min<int64_t>(last[s], v(SCI_GETLINECOUNT) - 1); ++line) {
+			if (!cmp.ignoresDone[s].insert(line).second) continue;
+			const auto text = lineText(v, line);
+			if (text.size() > kMaxLine) continue;
+			try { for (const Range& r : cmp.rules[s]->ignored(text.data(), text.size())) v(SCI_INDICATORFILLRANGE, v(SCI_POSITIONFROMLINE, line) + r.from, r.to - r.from); }
+			catch (const std::exception&) {}
 		}
 	}
 }
 
 // Keeps difference positions right after lines were added or removed by editing.
-void shiftHunks(int side, int64_t position, int64_t delta) {
+void shiftLines(int side, int64_t position, int64_t delta) {
 	const View& v = cmp.v(side);
 	const int64_t line = v(SCI_LINEFROMPOSITION, position), base = line + (v(SCI_POSITIONFROMLINE, line) != position);
 	const int64_t row = v(SCI_VISIBLEFROMDOCLINE, line);
 	for (Gap& g : cmp.gaps[side]) if (g.at > row) g.at += delta;
-	for (Hunk& h : cmp.hunks) {
-		int64_t &lo = side ? h.b0 : h.a0, &hi = side ? h.b1 : h.a1;
+	auto shift = [&](int64_t& lo, int64_t& hi) {
 		const bool empty = lo == hi;
 		if (lo >= base) lo = std::max(base, lo + delta);
 		if (empty) hi = lo;
 		else if (hi > base) hi = std::max(base, hi + delta);
-	}
+	};
+	for (Segment& g : cmp.segments) side ? shift(g.b0, g.b1) : shift(g.a0, g.a1);
+	for (MovedLines& m : cmp.moved[side]) shift(m.from, m.to);
+	for (int64_t& l : cmp.compared[side]) if (l >= base) l = std::max(base, l + delta);
+	cmp.ignoresDone[side].clear();
 }
 
-void goTo(const Hunk& h) {
-	const int side = h.b1 > h.b0 ? 1 : 0; // the side that has text to show
+void goTo(const Segment& g) {
+	const int side = g.b1 > g.b0 ? 1 : 0; // the side that has text to show
 	const View& v = cmp.v(side);
-	const int64_t line = side ? h.b0 : h.a0;
-	for (int s = 0; s < 2; ++s) cmp.v(s)(SCI_SETEMPTYSELECTION, cmp.v(s)(SCI_POSITIONFROMLINE, s ? h.b0 : h.a0));
-	v(SCI_SETFIRSTVISIBLELINE, (uptr_t)std::max<sptr_t>(0, v(SCI_VISIBLEFROMDOCLINE, line) - v(SCI_LINESONSCREEN) / 3));
+	for (int s = 0; s < 2; ++s) cmp.v(s)(SCI_SETEMPTYSELECTION, cmp.v(s)(SCI_POSITIONFROMLINE, g.from(s)));
+	v(SCI_SETFIRSTVISIBLELINE, (uptr_t)std::max<sptr_t>(0, v(SCI_VISIBLEFROMDOCLINE, g.from(side)) - v(SCI_LINESONSCREEN) / 3));
 	cmp.top[side] = -1;
 	syncFrom(side);
+	highlightVisible();
+}
+
+// Shows a row of the whole comparison in the middle of the screen, with the cursor on it.
+void goToRow(int side, int64_t row) {
+	const View& v = cmp.v(side);
+	const int64_t top = std::max<int64_t>(0, row - v(SCI_LINESONSCREEN) / 2);
+	for (int s = 0; s < 2; ++s) {
+		cmp.v(s)(SCI_SETFIRSTVISIBLELINE, (uptr_t)cmp.fromCommon(s, top));
+		cmp.top[s] = cmp.v(s)(SCI_GETFIRSTVISIBLELINE);
+	}
+	const sptr_t before = v(SCI_GETFIRSTVISIBLELINE);
+	v(SCI_SETEMPTYSELECTION, v(SCI_POSITIONFROMLINE, v(SCI_DOCLINEFROMVISIBLE, cmp.fromCommon(side, row))));
+	v(SCI_SETFIRSTVISIBLELINE, before);
+	SetFocus(v.hwnd);
 	highlightVisible();
 }
 
@@ -300,14 +383,14 @@ void step(bool forward) {
 	const int side = nppCall(NPPM_GETCURRENTVIEW) == cmp.viewOf[1] ? 1 : 0;
 	const View& v = cmp.v(side);
 	const int64_t line = v(SCI_LINEFROMPOSITION, v(SCI_GETCURRENTPOS));
-	auto at = [&](const Hunk& h) { return side ? h.b0 : h.a0; };
-	auto& hs = cmp.hunks;
+	const auto& ss = cmp.segments;
 	if (forward) {
-		auto it = std::partition_point(hs.begin(), hs.end(), [&](const Hunk& h) { return at(h) <= line; });
-		if (it != hs.end()) return goTo(*it);
+		auto g = std::partition_point(ss.begin(), ss.end(), [&](const Segment& x) { return x.from(side) <= line; });
+		while (g != ss.end() && !g->starts) ++g;
+		if (g != ss.end()) return goTo(*g);
 	} else {
-		auto it = std::partition_point(hs.begin(), hs.end(), [&](const Hunk& h) { return at(h) < line; });
-		if (it != hs.begin()) return goTo(*(it - 1));
+		auto g = std::partition_point(ss.begin(), ss.end(), [&](const Segment& x) { return x.from(side) < line; });
+		while (g != ss.begin()) if ((--g)->starts) return goTo(*g);
 	}
 	MessageBeep(MB_OK);
 }
@@ -315,6 +398,10 @@ void step(bool forward) {
 // Finds the two files and shows them in separate views. Returns false if there is nothing to compare.
 bool positionFiles(uptr_t& oldBuf, uptr_t& newBuf) {
 	newBuf = (uptr_t)nppCall(NPPM_GETCURRENTBUFFERID);
+	if (!firstBuffer && cmp.shown() && (newBuf == cmp.buffer[0] || newBuf == cmp.buffer[1])) { // the same pair again
+		oldBuf = cmp.buffer[0]; newBuf = cmp.buffer[1];
+		return true;
+	}
 	const int cur = (int)nppCall(NPPM_GETCURRENTVIEW);
 	const bool split = IsWindowVisible(view[0].hwnd) && IsWindowVisible(view[1].hwnd);
 	if (firstBuffer && firstBuffer != newBuf && viewOfBuffer(firstBuffer) >= 0) oldBuf = firstBuffer;
@@ -332,6 +419,158 @@ bool positionFiles(uptr_t& oldBuf, uptr_t& newBuf) {
 	return vo >= 0 && vn >= 0 && vo != vn && view[0](SCI_GETDOCPOINTER) != view[1](SCI_GETDOCPOINTER);
 }
 
+// Shows folded and hidden lines, except those being ignored, whose ranges are returned.
+std::vector<Range> settleVisibility(const View& v, const Options& o) {
+	std::vector<Range> folded, hidden, out;
+	if (v(SCI_GETALLLINESVISIBLE)) return out;
+	const int64_t lines = v(SCI_GETLINECOUNT);
+	if (!o.ignoreFolded && !o.ignoreHidden) {
+		v(SCI_FOLDALL, SC_FOLDACTION_EXPAND);
+		v(SCI_SHOWLINES, 0, lines - 1);
+		return out;
+	}
+	for (int64_t h = v(SCI_CONTRACTEDFOLDNEXT, 0); h >= 0;) {
+		const int64_t end = v(SCI_GETLASTCHILD, h, -1) + 1;
+		if (end > h + 1) folded.push_back({ h + 1, end });
+		h = std::max(end, h + 1) < lines ? v(SCI_CONTRACTEDFOLDNEXT, std::max(end, h + 1)) : -1;
+	}
+	auto f = folded.begin();
+	for (int64_t l = 0; l < lines; ++l) {
+		while (f != folded.end() && f->to <= l) ++f;
+		if (f != folded.end() && f->from <= l) { l = f->to - 1; continue; }
+		if (v(SCI_GETLINEVISIBLE, l)) continue;
+		if (!hidden.empty() && hidden.back().to == l) ++hidden.back().to; else hidden.push_back({ l, l + 1 });
+	}
+	if (!o.ignoreFolded) {
+		for (const Range& r : folded) v(SCI_FOLDCHILDREN, r.from - 1, SC_FOLDACTION_EXPAND);
+		for (const Range& r : hidden) v(SCI_HIDELINES, r.from, r.to - 1);
+		return hidden;
+	}
+	if (!o.ignoreHidden) { for (const Range& r : hidden) v(SCI_SHOWLINES, r.from, r.to - 1); return folded; }
+	out = folded;
+	out.insert(out.end(), hidden.begin(), hidden.end());
+	std::sort(out.begin(), out.end(), [](const Range& x, const Range& y) { return x.from < y.from; });
+	return out;
+}
+
+// Pairs of compared lines the user has tied together with bookmarks: the first with the first, and so on.
+std::vector<Pair> syncPoints(const LineIndex& a, const LineIndex& b) {
+	std::vector<Pair> out;
+	const int mask = 1 << (int)nppCall(NPPM_GETBOOKMARKID);
+	auto position = [](const LineIndex& x, int64_t line) { return x.line.empty() ? std::min(line, x.count) : std::lower_bound(x.line.begin(), x.line.end(), line) - x.line.begin(); };
+	for (int64_t la = -1, lb = -1;;) {
+		la = cmp.v(0)(SCI_MARKERNEXT, la + 1, mask); lb = cmp.v(1)(SCI_MARKERNEXT, lb + 1, mask);
+		if (la < 0 || lb < 0) return out;
+		out.push_back({ position(a, la), position(b, lb) });
+	}
+}
+
+// Compares the two positioned files and shows the result. Returns false if nothing differs.
+bool runCompare(int64_t& linesA, bool keepPosition) {
+	const unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+	for (int s = 0; s < 2; ++s) cmp.rules[s] = std::make_shared<Rules>(settings, (unsigned)cmp.v(s)(SCI_GETCODEPAGE));
+	const Rules &ra = *cmp.rules[0], &rb = *cmp.rules[1];
+	const Options& o = ra.o;
+
+	Quiet qa(cmp.v(0), true), qb(cmp.v(1), true);
+	const int64_t oldTop = keepPosition ? cmp.v(0)(SCI_DOCLINEFROMVISIBLE, cmp.v(0)(SCI_GETFIRSTVISIBLELINE)) : 0;
+	for (int s = 0; s < 2; ++s) cmp.invisible[s] = settleVisibility(cmp.v(s), o);
+	std::future<void> heights[2];
+	{
+		// Different line counts mean padding is needed, so start preparing for it now. If one file is far shorter,
+		// the longer one may well need none.
+		const int64_t n0 = cmp.v(0)(SCI_GETLINECOUNT), n1 = cmp.v(1)(SCI_GETLINECOUNT);
+		for (int s = 0; s < 2; ++s) {
+			const int64_t mine = s ? n1 : n0, other = s ? n0 : n1;
+			cmp.v(s)(SCI_GETCHARACTERPOINTER); // moves the text buffer's gap, so do it before any thread starts
+			if (mine != other && mine < other * 2) heights[s] = std::async(std::launch::async, prepareHeights, cmp.v(s));
+		}
+		LineIndex index[2];
+		for (int s = 0; s < 2; ++s) {
+			if (ra.raw()) indexView(cmp.v(s), index[s], WholeLine{}); else indexView(cmp.v(s), index[s], RuleLine{ cmp.rules[s].get() });
+			std::vector<std::pair<int64_t, int64_t>> skip;
+			for (const Range& r : cmp.invisible[s]) skip.push_back({ r.from, r.to });
+			index[s].drop(skip);
+			BENCH(mark(s ? "read_hash_B_ms" : "read_hash_A_ms"));
+		}
+		const LineIndex &a = index[0], &b = index[1];
+		linesA = a.lines;
+
+		std::vector<Hunk> hunks;
+		std::vector<Pair> stops;
+		if (o.bookmarkSync) stops = syncPoints(a, b);
+		stops.push_back({ a.count, b.count });
+		Pair at { 0, 0 };
+		for (const Pair& p : stops) {
+			auto part = Differ(a.hash.get() + at.a, p.a - at.a, b.hash.get() + at.b, p.b - at.b, threads).run();
+			slideDown(part, a.hash.get() + at.a, p.a - at.a, b.hash.get() + at.b, p.b - at.b);
+			if (stops.size() == 1) hunks = std::move(part);
+			else for (const Hunk& h : part) hunks.push_back({ h.a0 + at.a, h.a1 + at.a, h.b0 + at.b, h.b1 + at.b });
+			at = p;
+		}
+		BENCH(mark("line_diff_ms"));
+
+		std::vector<Move> moves;
+		if (o.detectMoves) moves = findMoves(a, b, hunks, threads);
+		for (const Move& m : moves) {
+			const MovedLines x { a.lineOf(m.a), a.lineOf(m.a + m.len - 1) + 1, b.lineOf(m.b) };
+			cmp.moved[0].push_back(x);
+			cmp.moved[1].push_back({ x.other, b.lineOf(m.b + m.len - 1) + 1, x.from });
+		}
+		auto& mb = cmp.moved[1];
+		std::sort(mb.begin(), mb.end(), [](const MovedLines& x, const MovedLines& y) { return x.from < y.from; });
+		BENCH(mark("find_moves_ms"));
+
+		std::vector<Pair> pairs;
+		if (o.detectSubBlock) {
+			auto source = [&](int s) {
+				const View& v = cmp.v(s);
+				return Source { (const char*)v(SCI_GETCHARACTERPOINTER), (size_t)v(SCI_GETLENGTH), &index[s], [&v](int64_t l) { return (size_t)v(SCI_POSITIONFROMLINE, l); } };
+			};
+			pairs = pairLines(source(0), source(1), ra, rb, hunks, moves, threads);
+		}
+		cmp.segments = layOut(a, b, hunks, pairs);
+		if (o.neverMarkIgnored) for (int s = 0; s < 2; ++s) cmp.compared[s] = std::move(index[s].line);
+		int64_t x = 0, row = 0;
+		for (Segment& g : cmp.segments) {
+			row += rowsOf(0, x, g.a0);
+			g.row = row;
+			row += std::max(rowsOf(0, g.a0, g.a1), rowsOf(1, g.b0, g.b1));
+			x = g.a1;
+		}
+		cmp.rows = row + rowsOf(0, x, cmp.v(0)(SCI_GETLINECOUNT));
+		BENCH(mark("pair_lines_ms"));
+	}
+	BENCH(mark("engine_cleanup_ms"));
+	const bool differs = std::any_of(cmp.segments.begin(), cmp.segments.end(), [](const Segment& g) { return g.kind != Kind::Ignored; });
+	bool pads[2] {};
+	if (differs) for (const Segment& g : cmp.segments) {
+		const int64_t extra = rowsOf(1, g.b0, g.b1) - rowsOf(0, g.a0, g.a1);
+		pads[0] |= extra > 0 && g.a1; pads[1] |= extra < 0 && g.b1;
+	}
+	for (int s = 0; s < 2; ++s) if (pads[s] && !heights[s].valid()) heights[s] = std::async(std::launch::async, prepareHeights, cmp.v(s));
+	for (auto& h : heights) if (h.valid()) h.get();
+	BENCH(mark("prepare_heights_ms"));
+	if (!differs && !keepPosition) return false;
+	for (int s = 0; s < 2; ++s) {
+		const View& v = cmp.v(s);
+		cmp.wrap[s] = v(SCI_GETWRAPMODE);
+		cmp.frame[s] = v(SCI_GETCARETLINEFRAME);
+		if (!cmp.frame[s]) v(SCI_SETCARETLINEFRAME, 1); // a filled caret line would hide the difference colour
+		v(SCI_SETWRAPMODE, SC_WRAP_NONE); // wrapped lines cannot line up
+	}
+	BENCH(mark("view_setup_ms"));
+	alignViews();
+	cmp.active = true;
+	if (keepPosition) {
+		cmp.v(0)(SCI_SETFIRSTVISIBLELINE, cmp.v(0)(SCI_VISIBLEFROMDOCLINE, oldTop));
+		cmp.top[0] = -1;
+		syncFrom(0);
+		highlightVisible();
+	} else goTo(*std::find_if(cmp.segments.begin(), cmp.segments.end(), [](const Segment& g) { return g.starts; }));
+	return true;
+}
+
 #ifdef FASTCMP_BENCH
 // Every matching line must sit on the same display row in both views.
 void benchCheck(int64_t na) {
@@ -343,68 +582,33 @@ void benchCheck(int64_t na) {
 			if (cmp.toCommon(0, cmp.v(0)(SCI_VISIBLEFROMDOCLINE, i + k)) != cmp.toCommon(1, cmp.v(1)(SCI_VISIBLEFROMDOCLINE, j + k))) ++bad;
 		}
 	};
-	int64_t changed = 0, added = 0, removed = 0;
-	for (const Hunk& h : cmp.hunks) {
-		run(h.a0);
-		i = h.a1; j = h.b1;
-		const int64_t la = h.a1 - h.a0, lb = h.b1 - h.b0, both = std::min(la, lb);
-		changed += both; removed += la - both; added += lb - both;
+	int64_t changed = 0, added = 0, removed = 0, moved = 0;
+	for (const Segment& g : cmp.segments) {
+		run(g.a0);
+		i = g.a1; j = g.b1;
+		if (g.kind == Kind::Changed) changed += g.size(0);
+		if (g.kind == Kind::Different) { removed += g.size(0); added += g.size(1); }
 	}
 	run(na);
-	bench::value("changed", (double)changed); bench::value("added", (double)added); bench::value("removed", (double)removed);
+	for (const MovedLines& m : cmp.moved[0]) moved += m.to - m.from;
+	bench::value("changed", (double)changed); bench::value("added", (double)(added - moved)); bench::value("removed", (double)(removed - moved)); bench::value("moved", (double)moved);
 	bench::value("align_checked", (double)checked); bench::value("align_wrong", (double)bad);
 }
 #endif
 
-// Compares the two positioned files and shows the result. Returns false if they are identical.
-bool runCompare(int64_t& linesA) {
-	Quiet qa(cmp.v(0), true), qb(cmp.v(1), true);
-	std::future<void> heights[2];
-	{
-		// Different line counts mean padding is needed, so start preparing for it now. If one file is far shorter,
-		// the longer one may well need none.
-		const int64_t n0 = cmp.v(0)(SCI_GETLINECOUNT), n1 = cmp.v(1)(SCI_GETLINECOUNT);
-		for (int s = 0; s < 2; ++s) {
-			const int64_t mine = s ? n1 : n0, other = s ? n0 : n1;
-			cmp.v(s)(SCI_GETCHARACTERPOINTER); // moves the text buffer's gap, so do it before any thread starts
-			if (mine != other && mine < other * 2) heights[s] = std::async(std::launch::async, prepareHeights, cmp.v(s));
-		}
-		LineIndex a, b;
-		indexView(cmp.v(0), a); BENCH(mark("read_hash_A_ms"));
-		indexView(cmp.v(1), b); BENCH(mark("read_hash_B_ms"));
-		linesA = a.count;
-		cmp.hunks = Differ(a.hash.get(), a.count, b.hash.get(), b.count, std::max(1u, std::thread::hardware_concurrency())).run();
-		BENCH(mark("line_diff_ms"));
-	}
-	BENCH(mark("engine_cleanup_ms"));
-	bool pads[2] {};
-	for (const Hunk& h : cmp.hunks) {
-		const int64_t extra = (h.b1 - h.b0) - (h.a1 - h.a0);
-		pads[0] |= extra > 0 && h.a1; pads[1] |= extra < 0 && h.b1;
-	}
-	for (int s = 0; s < 2; ++s) if (pads[s] && !heights[s].valid()) heights[s] = std::async(std::launch::async, prepareHeights, cmp.v(s));
-	for (auto& h : heights) if (h.valid()) h.get();
-	BENCH(mark("prepare_heights_ms"));
-	if (cmp.hunks.empty()) return false;
-	for (int s = 0; s < 2; ++s) {
-		const View& v = cmp.v(s);
-		cmp.wrap[s] = v(SCI_GETWRAPMODE);
-		cmp.frame[s] = v(SCI_GETCARETLINEFRAME);
-		if (!cmp.frame[s]) v(SCI_SETCARETLINEFRAME, 1); // a filled caret line would hide the difference colour
-		v(SCI_SETWRAPMODE, SC_WRAP_NONE); // wrapped or folded lines cannot line up
-		if (!v(SCI_GETALLLINESVISIBLE)) { v(SCI_FOLDALL, SC_FOLDACTION_EXPAND); v(SCI_SHOWLINES, 0, v(SCI_GETLINECOUNT) - 1); }
-	}
-	BENCH(mark("view_setup_ms"));
-	alignViews();
-	cmp.active = true;
-	goTo(cmp.hunks.front());
-	return true;
+bool sameBytes() {
+	const View &a = cmp.v(0), &b = cmp.v(1);
+	const sptr_t n = a(SCI_GETLENGTH);
+	return n == b(SCI_GETLENGTH) && !memcmp((const void*)a(SCI_GETCHARACTERPOINTER), (const void*)b(SCI_GETCHARACTERPOINTER), (size_t)n);
 }
 
-void compareFiles() {
+// keepPosition: compare the same pair again after a change, without moving.
+void compareFiles(bool keepPosition) {
 	uptr_t oldBuf = 0, newBuf = 0;
-	clearCompare();
-	if (!positionFiles(oldBuf, newBuf)) { say(L"Open two different files to compare them."); return; }
+	if (keepPosition) { oldBuf = cmp.buffer[0]; newBuf = cmp.buffer[1]; }
+	else if (!positionFiles(oldBuf, newBuf)) { clearCompare(); say(L"Open two different files to compare them."); return; }
+	clearCompare(true);
+	if (!keepPosition) { activate(oldBuf); activate(newBuf); }
 	setupStyles();
 
 	cmp.viewOf[0] = viewOfBuffer(oldBuf); cmp.viewOf[1] = 1 - cmp.viewOf[0];
@@ -413,8 +617,17 @@ void compareFiles() {
 
 	BENCH(start());
 	int64_t linesA = 0;
-	if (!runCompare(linesA)) { cmp = {}; BENCH(finish(2)); say(L"The files are identical."); return; }
+	if (!runCompare(linesA, keepPosition)) {
+		const bool same = sameBytes();
+		cmp = {};
+		navBar.show(false);
+		BENCH(finish(2));
+		say(same ? L"The files are identical." : L"The files match.\n\nThere are differences, but the current compare options ignore them.");
+		return;
+	}
 	BENCH(mark("go_to_first_ms"));
+	if (settings.navBar) { if (navBar.isVisible()) navBar.refresh(); else navBar.show(true); }
+	BENCH(mark("nav_bar_ms"));
 #ifdef FASTCMP_BENCH
 	for (const View& v : view) RedrawWindow(v.hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 	bench::mark("first_paint_ms");
@@ -424,18 +637,42 @@ void compareFiles() {
 	(void)linesA;
 }
 
-void cmdSetFirst() { firstBuffer = (uptr_t)nppCall(NPPM_GETCURRENTBUFFERID); }
-void cmdCompare() {
-	try { compareFiles(); }
+void tryCompare(bool keepPosition) {
+	try { compareFiles(keepPosition); }
 	catch (const std::exception& e) {
 		clearCompare(); cmp = {};
-		MessageBoxA(npp._nppHandle, (std::string("Compare failed: ") + e.what()).c_str(), "FasterCompare", MB_OK | MB_ICONERROR);
+		if (!dumping) MessageBoxA(npp._nppHandle, (std::string("Compare failed: ") + e.what()).c_str(), "FasterCompare", MB_OK | MB_ICONERROR);
 	}
-	firstBuffer = 0;
 }
+
+// Compares again shortly after the last edit.
+UINT_PTR timer = 0;
+void recompareLater(UINT ms) {
+	if (timer) KillTimer(nullptr, timer);
+	timer = SetTimer(nullptr, 0, ms, [](HWND, UINT, UINT_PTR id, DWORD) {
+		KillTimer(nullptr, id);
+		timer = 0;
+		if (cmp.shown() && settings.autoRecompare) tryCompare(true);
+	});
+}
+
+void cmdSetFirst() { firstBuffer = (uptr_t)nppCall(NPPM_GETCURRENTBUFFERID); }
+void cmdCompare() { tryCompare(false); firstBuffer = 0; }
 void cmdClear() { clearCompare(); }
 void cmdNext() { step(true); }
 void cmdPrev() { step(false); }
+void cmdOptions() {
+	if (DialogBoxParamW(module, MAKEINTRESOURCEW(IDD_OPTIONS), npp._nppHandle, optionsProc, 0) == 1 && cmp.shown()) tryCompare(true);
+}
+void toggle(bool Options::* option) { settings.*option = !(settings.*option); settings.save(); checkMenu(); }
+void cmdBookmarks() { toggle(&Options::bookmarkSync); if (cmp.shown()) tryCompare(true); }
+void cmdAuto() { toggle(&Options::autoRecompare); if (cmp.shown() && settings.autoRecompare) tryCompare(true); }
+void cmdNavBar() {
+	if (!ready) return; // Notepad++ reopens the panels of the last session at startup
+	toggle(&Options::navBar);
+	navBar.show(settings.navBar && cmp.active);
+}
+void navBarClosed() { settings.navBar = false; settings.save(); checkMenu(); }
 
 #ifdef FASTCMP_BENCH
 #include "inspect.h"
@@ -443,18 +680,27 @@ void cmdPrev() { step(false); }
 
 FuncItem items[] = {
 	{ L"Compare", cmdCompare }, { L"Set as First to Compare", cmdSetFirst }, { L"Clear Compare", cmdClear },
-	{ L"", nullptr }, { L"Next Difference", cmdNext }, { L"Previous Difference", cmdPrev } };
+	{ L"", nullptr }, { L"Next Difference", cmdNext }, { L"Previous Difference", cmdPrev },
+	{ L"", nullptr }, { L"Compare Options...", cmdOptions }, { L"Use Bookmarks as Sync Points", cmdBookmarks },
+	{ L"Auto Re-Compare on Change", cmdAuto }, { L"Navigation Bar", cmdNavBar } };
+
+void checkMenu() {
+	const std::pair<int, bool> checks[] = { { kBookmarkCommand, settings.bookmarkSync }, { kAutoCommand, settings.autoRecompare }, { kNavBarCommand, settings.navBar } };
+	for (auto [i, on] : checks) nppCall(NPPM_SETMENUITEMCHECK, items[i]._cmdID, on);
+}
 
 }
 
-BOOL APIENTRY DllMain(HINSTANCE, DWORD, LPVOID) { return TRUE; }
+BOOL APIENTRY DllMain(HINSTANCE h, DWORD reason, LPVOID) { if (reason == DLL_PROCESS_ATTACH) module = h; return TRUE; }
 
 extern "C" __declspec(dllexport) void setInfo(NppData d) {
 	npp = d;
 	view[0].init(d._scintillaMainHandle); view[1].init(d._scintillaSecondHandle);
 	int m = 0;
-	if (nppCall(NPPM_ALLOCATEMARKER, 3, (LPARAM)&m)) { markAdded = m; markRemoved = m + 1; markChanged = m + 2; }
-	if (nppCall(NPPM_ALLOCATEINDICATOR, 1, (LPARAM)&m)) indicInline = m;
+	if (nppCall(NPPM_ALLOCATEMARKER, 4, (LPARAM)&m)) { markAdded = m; markRemoved = m + 1; markChanged = m + 2; markMoved = m + 3; }
+	if (nppCall(NPPM_ALLOCATEINDICATOR, 3, (LPARAM)&m)) { indicInline = m; indicMoved = m + 1; indicIgnored = m + 2; }
+	settings.load();
+	for (int i : { kBookmarkCommand, kAutoCommand, kNavBarCommand }) items[i]._init2Check = i == kBookmarkCommand ? settings.bookmarkSync : i == kAutoCommand ? settings.autoRecompare : settings.navBar;
 }
 extern "C" __declspec(dllexport) const wchar_t* getName() { return kName; }
 extern "C" __declspec(dllexport) FuncItem* getFuncsArray(int* n) { *n = (int)std::size(items); return items; }
@@ -463,23 +709,30 @@ extern "C" __declspec(dllexport) BOOL isUnicode() { return TRUE; }
 
 extern "C" __declspec(dllexport) void beNotified(SCNotification* n) {
 	switch (n->nmhdr.code) {
-#ifdef FASTCMP_BENCH
 	case NPPN_READY:
+		ready = true;
+#ifdef FASTCMP_BENCH
 		if (getenv("CMPBENCH_OUT")) cmdCompare();
 		else if (const char* dump = getenv("FASTCMP_DUMP")) {
 			dumping = true;
-			cmdCompare();
 			inspect(dump);
 			TerminateProcess(GetCurrentProcess(), 0);
 		}
-		break;
 #endif
+		break;
+	case NPPN_DARKMODECHANGED:
+	case NPPN_WORDSTYLESUPDATED:
+		if (cmp.active) { setupStyles(); navBar.refresh(); }
+		break;
 	case SCN_UPDATEUI:
-		if (cmp.shown()) for (int s = 0; s < 2; ++s) if (n->nmhdr.hwndFrom == cmp.v(s).hwnd) { syncFrom(s); highlightVisible(); }
+		if (cmp.shown()) for (int s = 0; s < 2; ++s) if (n->nmhdr.hwndFrom == cmp.v(s).hwnd) { syncFrom(s); highlightVisible(); navBar.scrolled(); }
 		break;
 	case SCN_MODIFIED:
-		if (cmp.active && n->linesAdded) for (int s = 0; s < 2; ++s)
-			if (n->nmhdr.hwndFrom == cmp.v(s).hwnd && cmp.v(s)(SCI_GETDOCPOINTER) == cmp.doc[s]) shiftHunks(s, n->position, n->linesAdded);
+		if (cmp.active && (n->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT))) for (int s = 0; s < 2; ++s)
+			if (n->nmhdr.hwndFrom == cmp.v(s).hwnd && cmp.v(s)(SCI_GETDOCPOINTER) == cmp.doc[s]) {
+				if (n->linesAdded) { shiftLines(s, n->position, n->linesAdded); navBar.refresh(); }
+				if (settings.autoRecompare) recompareLater(n->linesAdded ? 500 : 1000);
+			}
 		break;
 	case NPPN_FILEBEFORECLOSE:
 		if (cmp.active && (n->nmhdr.idFrom == cmp.buffer[0] || n->nmhdr.idFrom == cmp.buffer[1])) clearCompare();
