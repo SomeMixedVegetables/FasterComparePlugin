@@ -25,6 +25,6 @@ $zip = "$out\FasterCompare-$version-x64.zip"
 Compress-Archive "$stage\*" $zip -Force
 Remove-Item $stage -Recurse
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-"$hash  $(Split-Path $zip -Leaf)" | Set-Content "$zip.sha256" -Encoding ascii
+[IO.File]::WriteAllText("$zip.sha256", "$hash  $(Split-Path $zip -Leaf)`n") # a plain newline, or sha256sum cannot read it
 "$zip"
 "SHA-256 $hash"
