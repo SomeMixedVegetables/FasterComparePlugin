@@ -1,4 +1,4 @@
-# Runs the instrumented ComparePlus in a portable Notepad++ on generated file pairs.
+# Runs a compare plugin built with BenchTimers.h (FasterCompareBench.dll, installed as the plugin) in a portable Notepad++ on generated file pairs.
 # Cases run one at a time so timings don't disturb each other.
 param(
 	[Parameter(Mandatory)][string]$Npp,      # portable notepad++.exe with the instrumented plugin

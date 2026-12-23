@@ -116,7 +116,6 @@ int64_t rowsOf(int side, int64_t from, int64_t to) {
 		n -= std::min(r->to, to) - std::max(r->from, from);
 	return n;
 }
-int64_t commonRows() { return cmp.rows; }
 void countRows() { // where each segment starts on display
 	int64_t x = 0, row = 0;
 	for (Segment& g : cmp.segments) {
@@ -572,9 +571,8 @@ bool runCompare(int64_t& linesA, bool keepPosition) {
 		std::vector<Move> moves;
 		if (o.detectMoves) moves = findMoves(a, b, hunks, threads);
 		for (const Move& m : moves) {
-			const MovedLines x { a.lineOf(m.a), a.lineOf(m.a + m.len - 1) + 1, b.lineOf(m.b) };
-			cmp.moved[0].push_back(x);
-			cmp.moved[1].push_back({ x.other, b.lineOf(m.b + m.len - 1) + 1, x.from });
+			cmp.moved[0].push_back({ a.lineOf(m.a), a.lineOf(m.a + m.len - 1) + 1 });
+			cmp.moved[1].push_back({ b.lineOf(m.b), b.lineOf(m.b + m.len - 1) + 1 });
 		}
 		auto& mb = cmp.moved[1];
 		std::sort(mb.begin(), mb.end(), [](const MovedLines& x, const MovedLines& y) { return x.from < y.from; });

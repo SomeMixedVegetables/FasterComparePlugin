@@ -294,7 +294,6 @@ struct Words {
 		}
 	}
 	int64_t size(int64_t from, int64_t to) const { return from < to ? tokens[to - 1].u1 - tokens[from].u0 : 0; }
-	Range bytes(int64_t from, int64_t to) const { return { units[tokens[from].u0].pos, units[tokens[to - 1].u1 - 1].pos + units[tokens[to - 1].u1 - 1].len }; }
 };
 
 }

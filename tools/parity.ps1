@@ -1,5 +1,5 @@
-# Compares FasterCompare with ComparePlus line by line under many option combinations. Both need their test builds
-# (see bench/), each in portable Notepad++ copies: <Theirs>1..n and <Ours>1..n, one per parallel lane.
+# Compares FasterCompare with ComparePlus line by line under many option combinations. FasterCompare
+# needs its test build (FasterCompareBench.dll), ComparePlus one changed to write the same FASTCMP_LIST file. Each is in portable Notepad++ copies: <Theirs>1..n and <Ours>1..n, one per parallel lane.
 param([Parameter(Mandatory)][string]$Theirs, [Parameter(Mandatory)][string]$Ours, [Parameter(Mandatory)][string]$Data,
 	[Parameter(Mandatory)][string]$Pairs, [string]$Only = '', [int]$Lanes = 3, [int]$Show = 3)
 $sets = [ordered]@{

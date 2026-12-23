@@ -21,7 +21,7 @@ struct Segment {
 };
 
 struct Move { int64_t a, b, len; };           // in compared lines
-struct MovedLines { int64_t from, to, other; }; // in file lines; other = where it went
+struct MovedLines { int64_t from, to; };       // in file lines
 struct Pair { int64_t a, b; };
 
 struct Source { const char* text; size_t size; const LineIndex* index; std::function<size_t(int64_t)> lineStart; };
@@ -42,14 +42,12 @@ inline std::vector<Move> findMoves(const LineIndex& A, const LineIndex& B, const
 	struct Item { uint64_t h; int64_t pos; }; // pos: line, ~line for B
 	const int rounds = (int)((la + lb) >> 24) + 1;
 	constexpr int kParts = 64;
-	const size_t chunks = std::min<size_t>(hs.size(), threads * 4);
 	std::vector<Pair> found;
 	// Work is split by hunks for many small ones and by lines within a big one.
 	struct Span { int64_t from, to; bool b; };
 	std::vector<Span> spans;
 	for (const Hunk& h : hs) for (int s = 0; s < 2; ++s)
 		for (int64_t p = s ? h.b0 : h.a0, e = s ? h.b1 : h.a1; p < e; p += 1 << 20) spans.push_back({ p, std::min<int64_t>(e, p + (1 << 20)), s != 0 });
-	(void)chunks;
 	const size_t groups = std::min<size_t>(spans.size(), threads * 4);
 	for (int round = 0; round < rounds; ++round) {
 		std::vector<std::vector<std::vector<Item>>> bucket(groups, std::vector<std::vector<Item>>(kParts));
