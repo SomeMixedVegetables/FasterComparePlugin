@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <uxtheme.h>
 #include <algorithm>
 #include <cstdlib>
 #include <future>

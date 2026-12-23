@@ -38,23 +38,14 @@ std::string cell(const View& v, const Row& r, size_t width) {
 	return t;
 }
 
-// The navigation bar as text: runs of pixel rows with the same colours, left | right.
+// The navigation bar as text: its runs of color, left side | right side.
 std::string NavBar::describe() const {
-	std::string out = "navbar: " + std::to_string(width) + "x" + std::to_string(height) + " bar=" + std::to_string(barHeight) + " rows=" + std::to_string(rows) + "\n";
-	if (width < 6 || !barHeight) return out;
-	auto name = [](uint32_t p) {
-		const int r = p >> 16 & 255, g = p >> 8 & 255, b = p & 255;
-		if (r == g && g == b) return r > 240 || r < 50 ? "same" : "blank";
-		return b > r + 20 ? "moved" : g > r + 20 ? "added" : r > g + 80 ? "removed" : "changed";
-	};
-	std::string last;
-	int shown = 0;
-	for (int y = 0; y < barHeight; ++y) {
-		const std::string now = std::string(name(picture[(size_t)y * width + 1])) + " | " + name(picture[(size_t)y * width + width - 2]);
-		if (now != last && ++shown <= 40) out += "  y=" + std::to_string(y) + ": " + now + "\n";
-		last = now;
-	}
-	return out + "  (" + std::to_string(shown) + " runs)\n";
+	static const char* const names[] = { "same", "added", "removed", "changed", "moved", "blank" };
+	std::string out = "navbar: panel " + std::to_string(width) + "x" + std::to_string(height) + ", bar " + std::to_string(pixels()) + " pixels, showing from " + std::to_string(offset)
+		+ ", " + std::to_string(rowsPerStep) + " rows per pixel at most\n";
+	for (size_t q = 0; q + 1 < runs.size() && q < 40; ++q)
+		out += "  y=" + std::to_string(runs[q].y * scale) + " row=" + std::to_string(runs[q].row) + ": " + names[runs[q].color[0]] + " | " + names[runs[q].color[1]] + "\n";
+	return out + "  (" + std::to_string(runs.empty() ? 0 : runs.size() - 1) + " runs)\n";
 }
 
 void inspect(const char* path) {
@@ -99,7 +90,7 @@ void inspect(const char* path) {
 			fprintf(f, "scroll: %lld positions, %lld wrong\n", (long long)steps, (long long)bad);
 		}
 		else if (s.rfind("click", 0) == 0 && cmp.active) { // click<percent> on the right half of the navigation bar
-			const int64_t row = navBar.rowAt((int)(navBar.pixels() * atof(s.c_str() + 5) / 100));
+			const int64_t row = navBar.rowAt((int64_t)(navBar.pixels() * atof(s.c_str() + 5) / 100));
 			goToRow(1, row);
 			fprintf(f, "click: went to row %lld, top row now %lld\n", (long long)row, (long long)topRow());
 		}

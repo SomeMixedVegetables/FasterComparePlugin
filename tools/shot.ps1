@@ -1,6 +1,6 @@
 # Opens two files in a portable Notepad++, runs FasterCompare menu commands and saves a picture after each.
 param([Parameter(Mandatory)][string]$Npp, [Parameter(Mandatory)][string]$A, [Parameter(Mandatory)][string]$B,
-	[Parameter(Mandatory)][string]$Out, [string[]]$Commands = @('Compare'))
+	[Parameter(Mandatory)][string]$Out, [string[]]$Commands = @('Compare'), [string]$Plugin = 'FasterCompare')
 Add-Type -ReferencedAssemblies System.Drawing @"
 using System; using System.Text; using System.Drawing; using System.Runtime.InteropServices;
 public static class W {
@@ -44,14 +44,14 @@ try {
 	foreach ($c in ($Commands -split ',')) {
 		if ($c -match "^(.+\.\.\.)(?::(.+))?$") { # opens a dialog: picture it, then click the controls given after the colon
 			$name, $clicks = $Matches[1], $Matches[2]; $n++
-			$ok = [W]::Post($h, "FasterCompare", $name); Start-Sleep -Milliseconds 700
+			$ok = [W]::Post($h, $Plugin, $name); Start-Sleep -Milliseconds 700
 			$d = [W]::Dialog($p.Id)
 			foreach ($id in ($clicks -split "\+" | Where-Object { $_ })) { if ($id -in "1", "2") { [W]::ShotDialog($d, "$Out$n.png") }; [W]::Click($d, [int]$id) }
 			Start-Sleep -Milliseconds 700
 			"$n '$c' sent: $ok, dialog found: $($d -ne 0), still open: $([W]::Dialog($p.Id) -eq $d), alive: $(-not $p.HasExited)"
 			continue
 		}
-		$ok = [W]::Run($h, 'FasterCompare', $c); Start-Sleep -Milliseconds 500; $n++
+		$ok = [W]::Run($h, $Plugin, $c); Start-Sleep -Milliseconds 500; $n++
 		[W]::Shot($h, 1900, 1000, "$Out$n.png"); "$n '$c' sent: $ok, alive: $(-not $p.HasExited)$([W]::Carets($h))"
 	}
 } finally { if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force } }
