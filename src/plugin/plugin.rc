@@ -1,5 +1,32 @@
 #include <windows.h>
 #include "resource.h"
+#include "version.h"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+BEGIN
+	BLOCK "StringFileInfo"
+	BEGIN
+		BLOCK "040904b0"
+		BEGIN
+			VALUE "FileDescription", "FasterCompare plugin for Notepad++"
+			VALUE "FileVersion", VERSION_TEXT
+			VALUE "InternalName", "FasterCompare"
+			VALUE "LegalCopyright", "FasterCompare contributors, GNU GPL v3"
+			VALUE "OriginalFilename", "FasterCompare.dll"
+			VALUE "ProductName", "FasterCompare"
+			VALUE "ProductVersion", VERSION_TEXT
+		END
+	END
+	BLOCK "VarFileInfo"
+	BEGIN
+		VALUE "Translation", 0x409, 1200
+	END
+END
 
 IDD_OPTIONS DIALOGEX 0, 0, 240, 332
 STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU

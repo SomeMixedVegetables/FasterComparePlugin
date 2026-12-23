@@ -16,7 +16,7 @@ set F=/nologo /O2 /std:c++20 /EHsc /W3 /D_CRT_SECURE_NO_WARNINGS
 cl %F% "$root\bench\gen.cpp" /Fe:gen.exe || exit /b 1
 cl %F% $cp "$root\tools\fcmp.cpp" /Fe:fcmp.exe || exit /b 1
 rc /nologo /fo plugin.res "$root\src\plugin\plugin.rc" || exit /b 1
-set P=%F% /bigobj /LD /DUNICODE /D_UNICODE /DBOOST_REGEX_STANDALONE /I"$root\third_party\npp" /I"$root\third_party\boost_regex\include" "$root\src\plugin\plugin.cpp" plugin.res
+set P=%F% /d1trimfile:"$root\\" /bigobj /LD /DUNICODE /D_UNICODE /DBOOST_REGEX_STANDALONE /I"$root\third_party\npp" /I"$root\third_party\boost_regex\include" "$root\src\plugin\plugin.cpp" plugin.res
 cl %P% /Fo:plugin.obj /Fe:FasterCompare.dll /link user32.lib gdi32.lib uxtheme.lib || exit /b 1
 cl %P% /DFASTCMP_BENCH /Fo:pluginbench.obj /Fe:FasterCompareBench.dll /link user32.lib gdi32.lib uxtheme.lib || exit /b 1
 "@ | Set-Content -Encoding ascii $bat
